@@ -1,0 +1,543 @@
+"""Unit tests for Deckvox voice_server, dictation_daemon, and voice_commands (no model weights required)."""
+
+from __future__ import annotations
+
+import asyncio
+import signal
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+
+import dictation_daemon
+import voice_commands
+import voice_server
+
+
+class FakeStream:
+    def __init__(self, text: str) -> None:
+        self.samples: list[float] = []
+        self.result = SimpleNamespace(text=text)
+
+    def accept_waveform(self, _sr: int, samples) -> None:
+        self.samples = list(samples)
+
+
+class FakeASR:
+    def __init__(self, text: str = "hello world") -> None:
+        self.text = text
+
+    def create_stream(self) -> FakeStream:
+        return FakeStream(self.text)
+
+    def decode_stream(self, _stream: FakeStream) -> None:
+        return None
+
+
+class TestVoiceServer(unittest.TestCase):
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_lazy_hot_load_transcribe_and_unload(self) -> None:
+        async def scenario() -> None:
+            old_asr = voice_server.asr_engine
+            old_last = voice_server.asr_last_used
+            old_load_sec = voice_server.asr_last_load_sec
+            voice_server.asr_engine = None
+            voice_server.asr_last_used = 0.0
+            voice_server.asr_last_load_sec = None
+            load_calls = 0
+
+            def fake_loader():
+                nonlocal load_calls
+                load_calls += 1
+                return FakeASR("测试 ok")
+
+            try:
+                with patch.object(voice_server, "_load_asr", side_effect=fake_loader):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        # Starts unloaded in low-RAM mode
+                        h0 = (await client.get("/health")).json()
+                        self.assertEqual(h0["status"], "ok")
+                        self.assertTrue(h0["asr_enabled"])
+                        self.assertFalse(h0["asr_loaded"])
+
+                        # Explicit hot-load
+                        l1 = (await client.post("/v1/models/load")).json()
+                        self.assertTrue(l1["loaded"])
+                        self.assertFalse(l1["already_loaded"])
+                        self.assertEqual(load_calls, 1)
+
+                        # Idempotent second load does not reload
+                        l2 = (await client.post("/v1/models/load")).json()
+                        self.assertTrue(l2["loaded"])
+                        self.assertTrue(l2["already_loaded"])
+                        self.assertEqual(load_calls, 1)
+
+                        # Raw PCM16 transcription works
+                        pcm = (np.zeros(1600, dtype=np.int16)).tobytes()
+                        r = await client.post("/v1/audio/transcriptions/pcm16", content=pcm)
+                        self.assertEqual(r.status_code, 200)
+                        self.assertEqual(r.json()["text"], "测试 ok")
+
+                        # Manual unload releases engine
+                        u1 = (await client.post("/v1/models/unload")).json()
+                        self.assertFalse(u1["loaded"])
+                        self.assertTrue(u1["unloaded"])
+                        self.assertIsNone(voice_server.asr_engine)
+
+                        # Unloading again is a clean no-op
+                        u2 = (await client.post("/v1/models/unload")).json()
+                        self.assertFalse(u2["unloaded"])
+
+                        # Transcription while unloaded automatically hot-loads again
+                        r2 = await client.post("/v1/audio/transcriptions/pcm16", content=pcm)
+                        self.assertEqual(r2.status_code, 200)
+                        self.assertEqual(r2.json()["text"], "测试 ok")
+                        self.assertEqual(load_calls, 2)
+            finally:
+                voice_server.asr_engine = old_asr
+                voice_server.asr_last_used = old_last
+                voice_server.asr_last_load_sec = old_load_sec
+
+        self._run(scenario())
+
+    def test_idle_unload_respects_activity_timestamp(self) -> None:
+        async def scenario() -> None:
+            old_asr = voice_server.asr_engine
+            old_last = voice_server.asr_last_used
+            old_idle = voice_server.IDLE_UNLOAD_SECONDS
+            voice_server.asr_engine = FakeASR("ok")
+            voice_server.IDLE_UNLOAD_SECONDS = 60.0
+            try:
+                # Recently used: idle unload must NOT drop the engine
+                voice_server.asr_last_used = voice_server.time.monotonic()
+                async with voice_server.asr_lock:
+                    dropped = await voice_server._unload_asr_locked("idle")
+                self.assertFalse(dropped)
+                self.assertIsNotNone(voice_server.asr_engine)
+
+                # Past idle window: idle unload drops the engine
+                voice_server.asr_last_used = voice_server.time.monotonic() - 120.0
+                async with voice_server.asr_lock:
+                    dropped = await voice_server._unload_asr_locked("idle")
+                self.assertTrue(dropped)
+                self.assertIsNone(voice_server.asr_engine)
+            finally:
+                voice_server.asr_engine = old_asr
+                voice_server.asr_last_used = old_last
+                voice_server.IDLE_UNLOAD_SECONDS = old_idle
+
+        self._run(scenario())
+
+
+class TestDictationDaemonHelpers(unittest.TestCase):
+    def test_needs_trailing_space_unicode(self) -> None:
+        self.assertTrue(dictation_daemon._needs_trailing_space("Hello world."))
+        self.assertTrue(dictation_daemon._needs_trailing_space("café"))
+        self.assertTrue(dictation_daemon._needs_trailing_space("über"))
+        self.assertFalse(dictation_daemon._needs_trailing_space("你好。"))
+        self.assertFalse(dictation_daemon._needs_trailing_space("中文"))
+        self.assertFalse(dictation_daemon._needs_trailing_space("already spaced "))
+        self.assertFalse(dictation_daemon._needs_trailing_space(""))
+
+    def test_decode_deck_button(self) -> None:
+        base = bytearray(64)
+        base[2] = 0x09
+        base[3] = 0x40
+        for name, (byte_idx, mask) in dictation_daemon.DECK_BUTTON_MAP.items():
+            pkt = bytearray(base)
+            self.assertFalse(dictation_daemon.decode_deck_button(bytes(pkt), name))
+            pkt[byte_idx] |= mask
+            self.assertTrue(dictation_daemon.decode_deck_button(bytes(pkt), name))
+
+        # Non-deck packet ignored
+        wrong = bytearray(64)
+        wrong[2] = 0x01
+        self.assertIsNone(dictation_daemon.decode_deck_button(bytes(wrong), "R1"))
+
+    def test_clipboard_leading_dash_uses_dbus_string_prefix(self) -> None:
+        backend = dictation_daemon.ClipboardBackend()
+        backend.wl_copy = None
+        backend.dbus_send = "/usr/bin/dbus-send"
+        with patch("dictation_daemon.subprocess.run") as mock_run:
+            mock_run.return_value = SimpleNamespace(returncode=0)
+            ok = backend.set_text("--dangerous -5")
+            self.assertTrue(ok)
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("string:--dangerous -5", cmd)
+
+    def test_signal_handler_enqueues_without_locking(self) -> None:
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+        daemon._handle_signal(signal.SIGUSR1, None)
+        daemon._handle_signal(signal.SIGUSR2, None)
+        daemon._handle_signal(signal.SIGTERM, None)
+        self.assertEqual(daemon.cmd_queue.get_nowait(), "toggle")
+        self.assertEqual(daemon.cmd_queue.get_nowait(), "stop")
+        self.assertEqual(daemon.cmd_queue.get_nowait(), "quit")
+
+    def test_enqueue_segment_evicts_oldest_when_full(self) -> None:
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=2)
+        a = np.array([1.0], dtype=np.float32)
+        b = np.array([2.0], dtype=np.float32)
+        c = np.array([3.0], dtype=np.float32)
+        daemon._enqueue_segment(a)
+        daemon._enqueue_segment(b)
+        daemon._enqueue_segment(c)
+        self.assertEqual(daemon.segment_queue.get_nowait()[0], 2.0)
+        self.assertEqual(daemon.segment_queue.get_nowait()[0], 3.0)
+
+    def test_format_preview_text(self) -> None:
+        self.assertEqual(dictation_daemon.format_preview_text("  HELLO   WORLD "), "hello world")
+        self.assertEqual(dictation_daemon.format_preview_text("昨天是 MONDAY"), "昨天是 monday")
+        self.assertEqual(dictation_daemon.format_preview_text("Mixed Case"), "Mixed Case")
+        self.assertEqual(dictation_daemon.format_preview_text("   "), "")
+        long_text = "a" * 120
+        clipped = dictation_daemon.format_preview_text(long_text, max_chars=20)
+        self.assertEqual(len(clipped), 20)
+        self.assertTrue(clipped.startswith("…"))
+
+    def test_previewer_generation_blocks_stale_hud_updates(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            prev = dictation_daemon.StreamingPreviewer(Path(tmp), hud, enabled=False)
+            prev.set_active(True)
+            gen1 = prev._generation
+            self.assertTrue(prev._is_current(gen1))
+            prev.set_active(False)
+            self.assertFalse(prev._is_current(gen1))
+            hud.close()
+
+    def test_hud_overlay_atomic_state_write(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            hud.update(visible=True, state="listening", text="你好 world", hint="R1 to stop")
+            data = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["visible"], True)
+            self.assertEqual(data["state"], "listening")
+            self.assertEqual(data["text"], "你好 world")
+            hud.close()
+
+    def test_deckvox_config_and_runtime_naming(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+
+        self.assertEqual(voice_server.logger.name, "deckvox.server")
+        self.assertEqual(dictation_daemon.logger.name, "deckvox.dictation")
+        self.assertEqual(voice_server.app.title, "Deckvox Local ASR Server")
+        if "DECKVOX_CONFIG" not in os.environ:
+            self.assertEqual(voice_server.CONFIG_FILE.parts[-2:], ("deckvox", "config.toml"))
+            self.assertEqual(dictation_daemon.CONFIG_FILE.parts[-2:], ("deckvox", "config.toml"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False):
+                rt, is_tmp = dictation_daemon._get_runtime_dir()
+                self.assertFalse(is_tmp)
+                self.assertEqual(rt, Path(tmp) / "deckvox")
+
+    def test_cfg_int_and_float_reject_booleans(self) -> None:
+        with patch.dict(voice_server._CFG, {"num_threads": True, "idle_unload_seconds": False}, clear=False):
+            self.assertEqual(voice_server._cfg_int("__NONEXISTENT_ENV__", "num_threads", 4), 4)
+            self.assertEqual(voice_server._cfg_float("__NONEXISTENT_ENV__", "idle_unload_seconds", 300.0), 300.0)
+        with patch.dict(dictation_daemon._CFG, {"preroll_frames": True, "min_silence": False}, clear=False):
+            self.assertEqual(dictation_daemon._cfg_int("__NONEXISTENT_ENV__", "preroll_frames", 10), 10)
+            self.assertEqual(dictation_daemon._cfg_float("__NONEXISTENT_ENV__", "min_silence", 0.52), 0.52)
+
+    def test_warmup_failure_clears_loading_hud_and_never_freezes(self) -> None:
+        import json
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon._warmup_lock = threading.Lock()
+            daemon._warmup_in_flight = False
+            daemon.active = True
+            daemon._in_speech = False
+            daemon._pending_segments = 0
+            daemon.button = "R1"
+            daemon.server_url = "http://test"
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+
+            def slow_fail(*_args, **_kwargs):
+                time.sleep(0.45)
+                raise httpx.ConnectError("connection refused")
+
+            with patch("dictation_daemon.httpx.post", side_effect=slow_fail):
+                daemon._trigger_model_warmup(show_ready_toast=False)
+                # Wait past 0.35s timer so loading state appears, then past failure
+                time.sleep(0.65)
+
+            state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "error")
+            self.assertIn("failed", state["text"].lower())
+            self.assertFalse(daemon._warmup_in_flight)
+            daemon.hud.close()
+
+    def test_auto_stop_silence_pauses_toggle_mode(self) -> None:
+        import json
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+            daemon.mode = "toggle"
+            daemon.active = True
+            daemon._in_speech = False
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._pending_segments = 0
+            daemon.warm_mic = True
+            daemon.flush_requested = False
+            daemon.auto_stop_silence_sec = 10.0
+            daemon._last_speech_ts = time.monotonic() - 15.0
+            daemon._last_dictation_end = 0.0
+            daemon.ondemand_thread = None
+            daemon.ondemand_stop = threading.Event()
+            daemon.chime_files = {}
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+
+            daemon._check_auto_stop_silence()
+            self.assertFalse(daemon.active)
+            state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertIn("idle silence", state["text"])
+            daemon.hud.close()
+
+    def test_hud_expected_idle_exit_does_not_disable_hud(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        class FakeProc:
+            pid = 424242
+            stderr = None
+
+            def __init__(self) -> None:
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True, idle_close_sec=0.05)
+            fake_proc = FakeProc()
+            hud.proc = fake_proc
+            hud._last_payload = (False, "idle", "", "")
+            hud._on_idle_close()
+            self.assertTrue(fake_proc.terminated)
+            self.assertIsNone(hud.proc)
+            # Watcher seeing expected exit keeps HUD enabled
+            hud._watch_stderr_and_exit(fake_proc)
+            self.assertTrue(hud.enabled)
+            hud.close()
+
+
+class TestVoiceCommands(unittest.TestCase):
+    def test_standalone_action_commands_en_and_zh(self) -> None:
+        self.assertEqual(voice_commands.parse_voice_command("Backspace.").key, "backspace")
+        self.assertEqual(voice_commands.parse_voice_command("退格。").key, "backspace")
+        self.assertEqual(voice_commands.parse_voice_command("backspace 4").repeat, 4)
+        self.assertEqual(voice_commands.parse_voice_command("Press enter!").key, "enter")
+        self.assertEqual(voice_commands.parse_voice_command("回车").key, "enter")
+        self.assertEqual(voice_commands.parse_voice_command("Scratch that.").kind, "delete_last")
+        self.assertEqual(voice_commands.parse_voice_command("删掉刚才那句。").kind, "delete_last")
+        self.assertEqual(voice_commands.parse_voice_command("Undo").ctrl, True)
+        self.assertEqual([a.key for a in voice_commands.parse_voice_commands("全選並刪除。")], ["a", "backspace"])
+        self.assertEqual([a.key for a in voice_commands.parse_voice_commands("全选并删除")], ["a", "backspace"])
+        self.assertEqual(
+            [a.key for a in voice_commands.parse_voice_commands("Select all and delete.")],
+            ["a", "backspace"],
+        )
+        self.assertEqual(
+            [a.key for a in voice_commands.parse_voice_commands("全選、複製、再貼上。")],
+            ["a", "c", "v"],
+        )
+        self.assertEqual(
+            [a.key for a in voice_commands.parse_voice_commands("幫我全選、複製、移到結尾、換行、再貼上")],
+            ["a", "c", "end", "enter", "v"],
+        )
+        self.assertEqual(
+            [a.key for a in voice_commands.parse_voice_commands("please select all, copy, then paste and press enter")],
+            ["a", "c", "v", "enter"],
+        )
+        self.assertEqual(voice_commands.parse_voice_commands("我想要複製這段文字然後貼上"), [])
+        self.assertEqual(voice_commands.parse_voice_command("刪掉三個字。").repeat, 3)
+        self.assertEqual(voice_commands.parse_voice_command("退格兩次").repeat, 2)
+        self.assertEqual(voice_commands.parse_voice_command("backspace five").repeat, 5)
+        self.assertEqual(voice_commands.parse_voice_command("往左移三個字").key, "left")
+        self.assertEqual(voice_commands.parse_voice_command("刪掉兩個詞").ctrl, True)
+        self.assertEqual(voice_commands.parse_voice_command("delete 3 words").repeat, 3)
+        self.assertEqual(voice_commands.parse_voice_command("剛才講錯了。").kind, "delete_last")
+        self.assertEqual(voice_commands.parse_voice_command("重講。").kind, "delete_last")
+        self.assertEqual(voice_commands.parse_voice_command("整行刪掉").kind, "delete_line")
+        self.assertEqual(voice_commands.parse_voice_command("全部複製").kind, "copy_all")
+        self.assertEqual(voice_commands.parse_voice_command("拷貝").key, "c")
+        self.assertEqual(voice_commands.parse_voice_command("貼上去").key, "v")
+        self.assertEqual(voice_commands.parse_voice_command("幫我存檔").key, "s")
+        self.assertEqual(voice_commands.parse_voice_command("帮我存档").key, "s")
+        self.assertEqual(voice_commands.parse_voice_command("储存档案").key, "s")
+        self.assertEqual(voice_commands.parse_voice_command("刚刚讲错了").kind, "delete_last")
+        self.assertEqual(voice_commands.parse_voice_command("复原一下").key, "z")
+        self.assertEqual(voice_commands.parse_voice_command("往上卷").key, "pageup")
+        self.assertEqual(voice_commands.parse_voice_command("往上滑兩次").repeat, 2)
+        self.assertEqual(voice_commands.parse_voice_command("下一頁三次").key, "pagedown")
+        self.assertEqual(voice_commands.parse_voice_command("下一頁三次").repeat, 3)
+        self.assertEqual(voice_commands.parse_voice_command("往上移两行").key, "up")
+        self.assertEqual(voice_commands.parse_voice_command("往上移两行").repeat, 2)
+        self.assertEqual(voice_commands.parse_voice_command("up 3 lines").key, "up")
+        self.assertEqual(voice_commands.parse_voice_command("up 3 lines").repeat, 3)
+        self.assertEqual(voice_commands.parse_voice_command("down 2 times").key, "down")
+        self.assertEqual(voice_commands.parse_voice_command("down 2 times").repeat, 2)
+        capped = voice_commands.parse_voice_command("move left 50")
+        self.assertEqual(capped.repeat, 20)
+        self.assertIn("×20", capped.label)
+        self.assertEqual(voice_commands.parse_voice_command("undo 3").repeat, 3)
+        self.assertEqual(voice_commands.parse_voice_command("撤銷兩次").repeat, 2)
+        self.assertEqual(voice_commands.parse_voice_command("拉到最上面").key, "home")
+        self.assertEqual(voice_commands.parse_voice_command("往下滑").key, "pagedown")
+        self.assertEqual(voice_commands.parse_voice_command("Stop dictation.").kind, "stop_dictation")
+
+    def test_normal_sentences_never_trigger_commands(self) -> None:
+        self.assertIsNone(voice_commands.parse_voice_command("Please delete this file and press enter."))
+        self.assertIsNone(voice_commands.parse_voice_command("我想删除这个文件再按回车。"))
+        self.assertIsNone(voice_commands.parse_voice_command("Do not undo my changes."))
+        self.assertIsNone(voice_commands.parse_voice_command("最上面。"))
+        self.assertIsNone(voice_commands.parse_voice_command("up one"))
+
+    def test_spoken_punctuation_en_and_zh(self) -> None:
+        self.assertEqual(voice_commands.apply_spoken_punctuation("Question mark."), "?")
+        self.assertEqual(voice_commands.apply_spoken_punctuation("句號"), "。")
+        self.assertEqual(voice_commands.apply_spoken_punctuation("驚嘆號"), "！")
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("Wait comma are you sure question mark"),
+            "Wait, are you sure?",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("Well ellipsis maybe dot dot dot"),
+            "Well... maybe...",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("我要分段处理这个问题"),
+            "我要分段处理这个问题",
+        )
+        self.assertEqual(voice_commands.apply_spoken_punctuation("分段"), "\n\n")
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("左引号 测试 右引号"),
+            "“测试”",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("你好 逗號 這是測試 句號"),
+            "你好，這是測試。",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("Hello new line world"),
+            "Hello\nworld",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("第一行 換行 第二行"),
+            "第一行\n第二行",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("左書名號 三體 右書名號"),
+            "《三體》",
+        )
+        self.assertEqual(
+            voice_commands.apply_spoken_punctuation("左引號 測試 右引號"),
+            "「測試」",
+        )
+
+    def test_chinese_script_opencc_profiles(self) -> None:
+        conv_twp = dictation_daemon.build_chinese_converter("s2twp")
+        conv_t2s = dictation_daemon.build_chinese_converter("t2s")
+        self.assertIsNotNone(conv_twp)
+        self.assertIsNotNone(conv_t2s)
+        self.assertEqual(
+            dictation_daemon.convert_chinese("软件和内存测试。", conv_twp),
+            "軟體和記憶體測試。",
+        )
+        self.assertEqual(
+            dictation_daemon.convert_chinese("語音識別測試。", conv_t2s),
+            "语音识别测试。",
+        )
+        self.assertEqual(
+            dictation_daemon.format_preview_text("测试 VIDEO 内存", conv_twp),
+            "測試 video 記憶體",
+        )
+        self.assertIsNone(dictation_daemon.build_chinese_converter("none"))
+        # Commands work seamlessly under both Simplified and OpenCC-converted outputs
+        for cmd_text in ("发送", "傳送", "撤销上一步", "撤銷上一步", "复原", "復原", "删掉刚才那句", "刪掉剛纔那句"):
+            self.assertIsNotNone(voice_commands.parse_voice_command(cmd_text), f"Missed command: {cmd_text}")
+
+
+    def test_stop_dictation_voice_command_clears_pending_and_hides_hud(self) -> None:
+        import json
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+            daemon.active = True
+            daemon._in_speech = False
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._pending_segments = 1
+            daemon.warm_mic = True
+            daemon.flush_requested = False
+            daemon.ondemand_thread = None
+            daemon.ondemand_stop = threading.Event()
+            daemon.chime_files = {}
+            daemon.zh_converter = None
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+            daemon.kbd = dictation_daemon.UInputPasteKeyboard()
+            daemon.hud.update(visible=True, state="polishing", text="stop dictation")
+
+            fake_resp = SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"text": "stop dictation.", "latency_ms": 100.0, "rtf": 0.2},
+            )
+            daemon.http = SimpleNamespace(post=lambda *_a, **_kw: fake_resp)
+            daemon.server_url = "http://test"
+
+            daemon.segment_queue.put(np.zeros(3200, dtype=np.float32))
+            daemon.segment_queue.put(None)
+            daemon._transcribe_worker()
+
+            self.assertEqual(daemon._pending_segments, 0)
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "stop")
+            daemon.stop_dictation()
+            state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertFalse(state["visible"])
+            self.assertEqual(state["state"], "idle")
+            daemon.hud.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

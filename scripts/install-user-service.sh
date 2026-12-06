@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SERVICE_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+APP_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+
+VOICE_HOST="${VOICE_HOST:-127.0.0.1}"
+VOICE_PORT="${VOICE_PORT:-8765}"
+
+mkdir -p "${SERVICE_DIR}" "${APP_DIR}"
+
+# Optional server overrides (unset by default so ~/.config/deckvox/config.toml [server] works directly)
+OPTIONAL_SERVER_ENV=""
+for var in VOICE_NUM_THREADS VOICE_LAZY_LOAD VOICE_IDLE_UNLOAD_SECONDS VOICE_ASR_MODEL VOICE_HOTWORDS; do
+  if [[ -n "${!var:-}" ]]; then
+    OPTIONAL_SERVER_ENV+="Environment=${var}=${!var}"$'\n'
+  fi
+done
+
+cat > "${SERVICE_DIR}/deckvox-server.service" <<EOF
+[Unit]
+Description=Deckvox Local ASR Server (Qwen3-ASR-0.6B INT8, Low-RAM Lazy/Idle Unload)
+After=network.target pipewire.service
+
+[Service]
+Type=simple
+WorkingDirectory=${PROJECT_DIR}
+Environment=VOICE_HOST=${VOICE_HOST}
+Environment=VOICE_PORT=${VOICE_PORT}
+${OPTIONAL_SERVER_ENV}ExecStart="${PROJECT_DIR}/.venv/bin/uvicorn" voice_server:app --host \${VOICE_HOST} --port \${VOICE_PORT}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
+# Note: dictation settings are loaded from ~/.config/deckvox/config.toml (with built-in defaults)
+# unless explicitly exported when running this installer, so user TOML settings are never shadowed.
+OPTIONAL_ENV=""
+for var in DICTATION_BUTTON DICTATION_PRELOAD_BUTTON DICTATION_MODE DICTATION_WARM_MIC DICTATION_IDLE_MIC_CLOSE DICTATION_AUTO_STOP_SILENCE DICTATION_HUD DICTATION_HUD_IDLE_CLOSE DICTATION_LIVE_PREVIEW DICTATION_VOICE_COMMANDS DICTATION_CHINESE_VARIANT DICTATION_MIN_SILENCE DICTATION_PASTE_SHIFT; do
+  if [[ -n "${!var:-}" ]]; then
+    OPTIONAL_ENV+="Environment=${var}=${!var}"$'\n'
+  fi
+done
+
+cat > "${SERVICE_DIR}/deckvox-daemon.service" <<EOF
+[Unit]
+Description=Deckvox Continuous Voice Dictation & Commands (Hardware Trigger + Silero VAD)
+After=deckvox-server.service graphical-session.target pipewire.service
+Wants=deckvox-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=${PROJECT_DIR}
+Environment=VOICE_SERVER_URL=http://${VOICE_HOST}:${VOICE_PORT}
+${OPTIONAL_ENV}ExecStart="${PROJECT_DIR}/.venv/bin/python" "${PROJECT_DIR}/dictation_daemon.py"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
+cat > "${APP_DIR}/deckvox-toggle.desktop" <<EOF
+[Desktop Entry]
+Name=Toggle Deckvox
+GenericName=Voice Dictation & Commands Trigger
+Comment=Toggle Deckvox local continuous voice dictation ON/OFF
+Exec="${PROJECT_DIR}/scripts/dictate-toggle.sh"
+Icon=audio-input-microphone
+Terminal=false
+Type=Application
+Categories=Utility;Audio;
+Keywords=dictation;voice;mic;asr;speech;command;deckvox;
+EOF
+
+echo "Installed user systemd units and desktop toggle launcher:"
+echo "  ${SERVICE_DIR}/deckvox-server.service"
+echo "  ${SERVICE_DIR}/deckvox-daemon.service"
+echo "  ${APP_DIR}/deckvox-toggle.desktop"

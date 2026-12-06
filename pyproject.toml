@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deckvox"
+version = "0.2.0"
+description = "Local-first, low-RAM OpenAI-compatible ASR server and hardware-triggered continuous dictation daemon for Steam Deck and Linux Wayland."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "numpy>=1.26.0,<3.0.0",
+    "opencc-python-reimplemented>=0.1.7,<1.0.0",
+    "pydantic>=2.7.0,<3.0.0",
+    "python-multipart>=0.0.9,<1.0.0",
+    "sherpa-onnx>=1.12.34,<3.0.0",
+    "soundfile>=0.12.1,<1.0.0",
+    "uvicorn>=0.30.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/delirious6423/deckvox"
+Repository = "https://github.com/delirious6423/deckvox"
+Issues = "https://github.com/delirious6423/deckvox/issues"
+
+[project.scripts]
+deckvox = "voice_cli:main"
+deckvox-server = "voice_server:main"
+deckvox-daemon = "dictation_daemon:main"
+deckvox-cli = "voice_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
+only-include = [
+    "voice_server.py",
+    "dictation_daemon.py",
+    "voice_commands.py",
+    "voice_cli.py",
+    "hud_overlay.qml",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["B008", "E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,1898 @@
+#!/usr/bin/env python3
+"""Continuous local voice dictation daemon with Steam Deck hardware button trigger.
+
+Features:
+- Hardware button trigger via Steam Deck raw HID (VID 28DE / PID 1205, input2 interface),
+  supporting R1, L1, L4, R4, L5, R5, or 'none' (signal/hotkey-only mode for non-Deck Linux).
+- Signal-safe toggle/stop via SIGUSR1 / SIGUSR2 (enqueued to the main loop; zero deadlock risk).
+- Real-time Silero VAD (sherpa-onnx) chunks continuous speech on natural pauses and streams
+  raw 16 kHz s16le PCM to the local voice server without dropping speech while transcribing.
+- Configurable mic capture mode:
+    * DICTATION_WARM_MIC=1 (default): keeps a low-latency PipeWire stream warm with a 320 ms
+      pre-roll ring buffer for instant (<20 ms) start with no clipped first syllables.
+      Note: keeps the mic active while idle (may keep Bluetooth headsets in HFP call mode).
+    * DICTATION_WARM_MIC=0: opens PipeWire mic capture strictly on demand while active
+      (0% idle mic usage; ~1s PipeWire wake-up on start).
+- Bilingual UTF-8 auto-paste on Wayland/X11 using KDE Klipper / wl-clipboard / xclip plus
+  pure-Python Linux /dev/uinput Ctrl+V injection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import fcntl
+import glob
+import io
+import json
+import logging
+import math
+import os
+import platform
+import queue
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+import httpx
+import numpy as np
+import sherpa_onnx
+import soundfile as sf
+
+try:
+    from opencc import OpenCC
+except ImportError:  # pragma: no cover
+    OpenCC = None  # type: ignore[assignment,misc]
+
+import voice_commands
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+__version__ = "0.2.0"
+
+logging.basicConfig(
+    level=os.environ.get("DICTATION_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("deckvox.dictation")
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = Path(
+    os.environ.get(
+        "DECKVOX_CONFIG",
+        str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml"),
+    )
+)
+
+
+def _load_toml_config(path: Path) -> dict[str, object]:
+    if tomllib is None or not path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        section = data.get("dictation", data)
+        return section if isinstance(section, dict) else {}
+    except Exception as exc:
+        logger.warning("Failed to parse config %s: %s", path, exc)
+        return {}
+
+
+_CFG = _load_toml_config(CONFIG_FILE)
+
+
+def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
+    if env_key in os.environ:
+        return os.environ[env_key]
+    val = _CFG.get(toml_key)
+    return str(val) if val is not None else default
+
+
+def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
+    if env_key in os.environ:
+        return os.environ[env_key].strip().lower() not in ("0", "false", "no", "off", "")
+    val = _CFG.get(toml_key)
+    if isinstance(val, bool):
+        return val
+    return default
+
+
+def _cfg_float(env_key: str, toml_key: str, default: float) -> float:
+    if env_key in os.environ:
+        return float(os.environ[env_key])
+    val = _CFG.get(toml_key)
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
+def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
+    if env_key in os.environ:
+        return int(os.environ[env_key])
+    val = _CFG.get(toml_key)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+
+
+VAD_MODEL_PATH = Path(_cfg_str("DICTATION_VAD_MODEL", "vad_model", str(BASE_DIR / "models" / "silero_vad.onnx")))
+DEFAULT_PARAFORMER_DIR = BASE_DIR / "models" / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"
+DEFAULT_ZIPFORMER_DIR = BASE_DIR / "models" / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+PREVIEW_MODEL_DIR = Path(
+    _cfg_str(
+        "DICTATION_PREVIEW_MODEL",
+        "preview_model",
+        str(DEFAULT_PARAFORMER_DIR if DEFAULT_PARAFORMER_DIR.is_dir() else DEFAULT_ZIPFORMER_DIR),
+    )
+)
+HUD_QML_PATH = BASE_DIR / "hud_overlay.qml"
+ENABLE_HUD = _cfg_bool("DICTATION_HUD", "hud", True)
+HUD_IDLE_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_HUD_IDLE_CLOSE", "hud_idle_close_seconds", 60.0))
+ENABLE_LIVE_PREVIEW = _cfg_bool("DICTATION_LIVE_PREVIEW", "live_preview", False)
+ENABLE_VOICE_COMMANDS = _cfg_bool("DICTATION_VOICE_COMMANDS", "voice_commands", True)
+CHINESE_VARIANT = _cfg_str("DICTATION_CHINESE_VARIANT", "chinese_variant", "none").strip().lower()
+PREVIEW_THREADS = max(1, _cfg_int("DICTATION_PREVIEW_THREADS", "preview_threads", 2))
+VOICE_SERVER_URL = _cfg_str("VOICE_SERVER_URL", "server_url", "http://127.0.0.1:8765")
+DEFAULT_BUTTON = _cfg_str("DICTATION_BUTTON", "button", "L4").upper()
+DEFAULT_PRELOAD_BUTTON = _cfg_str("DICTATION_PRELOAD_BUTTON", "preload_button", "NONE").upper()
+DEFAULT_MODE = _cfg_str("DICTATION_MODE", "mode", "toggle").lower()
+WARM_MIC = _cfg_bool("DICTATION_WARM_MIC", "warm_mic", True)
+IDLE_MIC_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_IDLE_MIC_CLOSE", "idle_mic_close_seconds", 45.0))
+AUTO_STOP_SILENCE_SEC = max(0.0, _cfg_float("DICTATION_AUTO_STOP_SILENCE", "auto_stop_silence_seconds", 60.0))
+RESTORE_CLIPBOARD = _cfg_bool("DICTATION_RESTORE_CLIPBOARD", "restore_clipboard", True)
+PASTE_WITH_SHIFT = _cfg_bool("DICTATION_PASTE_SHIFT", "paste_with_shift", False)
+PLAY_CHIMES = _cfg_bool("DICTATION_CHIMES", "chimes", True)
+SEND_NOTIFICATIONS = _cfg_bool("DICTATION_NOTIFY", "notify", True)
+MIN_SILENCE_SEC = _cfg_float("DICTATION_MIN_SILENCE", "min_silence", 0.52)
+MIN_SPEECH_SEC = _cfg_float("DICTATION_MIN_SPEECH", "min_speech", 0.25)
+VAD_THRESHOLD = _cfg_float("DICTATION_VAD_THRESHOLD", "vad_threshold", 0.50)
+PREROLL_FRAMES = _cfg_int("DICTATION_PREROLL_FRAMES", "preroll_frames", 10)  # 10 * 32 ms = 320 ms
+SAMPLE_RATE = 16000
+WINDOW_SIZE = 512  # 32 ms @ 16 kHz
+
+# Linux kernel drivers/hid/hid-steam.c (ID_CONTROLLER_DECK_STATE: pkt[2]==0x09, pkt[3]==0x40)
+STEAM_DECK_HID_ID = "0003:000028DE:00001205"
+DECK_BUTTON_MAP: dict[str, tuple[int, int]] = {
+    "R1": (8, 1 << 2),   # BTN_TR:     byte 8, bit 2 (Right Bumper)
+    "L1": (8, 1 << 3),   # BTN_TL:     byte 8, bit 3 (Left Bumper)
+    "L4": (13, 1 << 1),  # BTN_GRIPL:  byte 13, bit 1 (Upper-Left Back Paddle)
+    "R4": (13, 1 << 2),  # BTN_GRIPR:  byte 13, bit 2 (Upper-Right Back Paddle)
+    "L5": (9, 1 << 7),   # BTN_GRIPL2: byte 9, bit 7 (Lower-Left Back Paddle)
+    "R5": (10, 1 << 0),  # BTN_GRIPR2: byte 10, bit 0 (Lower-Right Back Paddle)
+}
+VALID_BUTTONS = (*DECK_BUTTON_MAP.keys(), "NONE")
+
+# Linux input / uinput constants (64-bit little-endian Linux: x86_64 / aarch64)
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_REPORT = 0x00
+KEY_ESC = 1
+KEY_BACKSPACE = 14
+KEY_TAB = 15
+KEY_ENTER = 28
+KEY_LEFTCTRL = 29
+KEY_A = 30
+KEY_S = 31
+KEY_F = 33
+KEY_LEFTSHIFT = 42
+KEY_Z = 44
+KEY_X = 45
+KEY_C = 46
+KEY_V = 47
+KEY_HOME = 102
+KEY_UP = 103
+KEY_PAGEUP = 104
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_END = 107
+KEY_DOWN = 108
+KEY_PAGEDOWN = 109
+KEY_DELETE = 111
+
+KEY_NAME_MAP: dict[str, int] = {
+    "esc": KEY_ESC,
+    "backspace": KEY_BACKSPACE,
+    "tab": KEY_TAB,
+    "enter": KEY_ENTER,
+    "a": KEY_A,
+    "s": KEY_S,
+    "f": KEY_F,
+    "z": KEY_Z,
+    "x": KEY_X,
+    "c": KEY_C,
+    "v": KEY_V,
+    "home": KEY_HOME,
+    "up": KEY_UP,
+    "pageup": KEY_PAGEUP,
+    "left": KEY_LEFT,
+    "right": KEY_RIGHT,
+    "end": KEY_END,
+    "down": KEY_DOWN,
+    "pagedown": KEY_PAGEDOWN,
+    "delete": KEY_DELETE,
+}
+
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_SETUP = 0x405C5503
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+BUS_VIRTUAL = 0x06
+
+
+def _get_runtime_dir() -> tuple[Path, bool]:
+    """Return a user-private (0700) runtime directory, avoiding predictable /tmp paths."""
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_rt and os.path.isdir(xdg_rt):
+        rt = Path(xdg_rt) / "deckvox"
+        rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(rt, 0o700)
+        return rt, False
+    tmp = Path(tempfile.mkdtemp(prefix="deckvox-"))
+    os.chmod(tmp, 0o700)
+    return tmp, True
+
+
+def _spawn_and_reap(cmd: list[str], env: dict[str, str] | None = None) -> None:
+    """Spawn a short-lived helper command and reap it asynchronously to prevent zombies."""
+
+    def _run() -> None:
+        try:
+            subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+class UInputPasteKeyboard:
+    """Minimal pure-Python /dev/uinput virtual keyboard for Wayland/X11 Ctrl+V paste."""
+
+    def __init__(self) -> None:
+        self.fd: int | None = None
+        self.available: bool = False
+
+    def open(self) -> bool:
+        if self.fd is not None:
+            return True
+        if sys.platform != "linux" or struct.calcsize("P") != 8 or sys.byteorder != "little":
+            logger.warning("Direct /dev/uinput paste requires 64-bit little-endian Linux (got %s)", platform.machine())
+            self.available = False
+            return False
+
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, *KEY_NAME_MAP.values()):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, key)
+            setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x1234, 0x5678, 1, b"Deckvox-Kbd", 0)
+            fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            time.sleep(0.3)
+            self.fd = fd
+            self.available = True
+            return True
+        except Exception:
+            os.close(fd)
+            self.available = False
+            raise
+
+    def close(self) -> None:
+        self.available = False
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except Exception:
+                pass
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+            self.fd = None
+
+    def _emit(self, ev_type: int, code: int, value: int) -> None:
+        assert self.fd is not None
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        os.write(self.fd, struct.pack("<qqHHi", sec, usec, ev_type, code, value))
+
+    def send_key(self, key_name: str, ctrl: bool = False, shift: bool = False, repeat: int = 1) -> None:
+        if not self.available or self.fd is None:
+            return
+        keycode = KEY_NAME_MAP.get(key_name.lower())
+        if keycode is None:
+            return
+        for _ in range(max(1, repeat)):
+            if ctrl:
+                self._emit(EV_KEY, KEY_LEFTCTRL, 1)
+            if shift:
+                self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
+            if ctrl or shift:
+                self._emit(EV_SYN, SYN_REPORT, 0)
+                time.sleep(0.008)
+
+            self._emit(EV_KEY, keycode, 1)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.012)
+
+            self._emit(EV_KEY, keycode, 0)
+            if shift:
+                self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
+            if ctrl:
+                self._emit(EV_KEY, KEY_LEFTCTRL, 0)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            if repeat > 1:
+                time.sleep(0.008)
+
+    def send_paste(self, with_shift: bool = False) -> None:
+        self.send_key("v", ctrl=True, shift=with_shift, repeat=1)
+
+
+def _dbus_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if "DBUS_SESSION_BUS_ADDRESS" not in env:
+        bus = f"/run/user/{os.getuid()}/bus"
+        if os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
+
+
+class ClipboardBackend:
+    """Cross-desktop clipboard abstraction (wl-clipboard -> KDE Klipper -> xclip/xsel)."""
+
+    def __init__(self) -> None:
+        self.wl_copy = shutil.which("wl-copy")
+        self.wl_paste = shutil.which("wl-paste")
+        self.dbus_send = shutil.which("dbus-send")
+        self.qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        self.xclip = shutil.which("xclip")
+        self.xsel = shutil.which("xsel")
+
+    def get_text_if_plain(self) -> str | None:
+        """Return current plain-text clipboard, or None if non-text/binary (e.g. image) to avoid clobbering."""
+        if self.wl_paste and os.environ.get("WAYLAND_DISPLAY"):
+            types_proc = subprocess.run(
+                [self.wl_paste, "--list-types"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if types_proc.returncode == 0:
+                types = set(types_proc.stdout.splitlines())
+                if any(t.startswith("image/") or t == "text/uri-list" for t in types):
+                    return None
+                val = subprocess.run(
+                    [self.wl_paste, "--no-newline"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                return val.stdout if val.returncode == 0 else None
+
+        if self.qdbus:
+            proc = subprocess.run(
+                [self.qdbus, "org.kde.klipper", "/klipper", "getClipboardContents"],
+                capture_output=True,
+                text=True,
+                env=_dbus_env(),
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                text = proc.stdout.removesuffix("\n")
+                # Empty string from Klipper often indicates an image/non-text clipboard entry; do not overwrite later
+                return text if text != "" else None
+
+        if self.xclip and os.environ.get("DISPLAY"):
+            proc = subprocess.run(
+                [self.xclip, "-selection", "clipboard", "-o"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            return proc.stdout if proc.returncode == 0 and proc.stdout != "" else None
+
+        if self.xsel and os.environ.get("DISPLAY"):
+            proc = subprocess.run(
+                [self.xsel, "--clipboard", "--output"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            return proc.stdout if proc.returncode == 0 and proc.stdout != "" else None
+
+        return None
+
+    def set_text(self, text: str) -> bool:
+        if self.wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+            proc = subprocess.run(
+                [self.wl_copy, "--"],
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+
+        # Use dbus-send with explicit `string:` prefix so transcripts starting with '-' are never parsed as flags
+        if self.dbus_send:
+            proc = subprocess.run(
+                [
+                    self.dbus_send,
+                    "--session",
+                    "--type=method_call",
+                    "--print-reply",
+                    "--dest=org.kde.klipper",
+                    "/klipper",
+                    "org.kde.klipper.klipper.setClipboardContents",
+                    f"string:{text}",
+                ],
+                env=_dbus_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+
+        if self.qdbus:
+            proc = subprocess.run(
+                [self.qdbus, "org.kde.klipper", "/klipper", "setClipboardContents", text],
+                env=_dbus_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+
+        if self.xclip and os.environ.get("DISPLAY"):
+            proc = subprocess.run(
+                [self.xclip, "-selection", "clipboard", "-i"],
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+
+        if self.xsel and os.environ.get("DISPLAY"):
+            proc = subprocess.run(
+                [self.xsel, "--clipboard", "--input"],
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+
+        return False
+
+
+def notify(title: str, body: str) -> None:
+    if not SEND_NOTIFICATIONS:
+        return
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    _spawn_and_reap(
+        [
+            notify_bin,
+            "-a",
+            "Deckvox",
+            "-t",
+            "1600",
+            "-h",
+            "string:x-canonical-private-synchronous:deckvox",
+            "--",
+            title,
+            body,
+        ],
+        env=_dbus_env(),
+    )
+
+
+def prepare_chimes(runtime_dir: Path) -> dict[bool, Path]:
+    chime_files: dict[bool, Path] = {}
+    sr = 24000
+    for rising, name in ((True, "on"), (False, "off")):
+        path = runtime_dir / f"chime-{name}.wav"
+        freqs = (740.0, 1046.5) if rising else (880.0, 587.3)
+        parts = []
+        for f in freqs:
+            n = int(sr * 0.055)
+            t = np.arange(n, dtype=np.float32) / sr
+            env = np.minimum(1.0, np.minimum(t * 100.0, (0.055 - t) * 100.0))
+            parts.append(0.16 * env * np.sin(2.0 * math.pi * f * t))
+        sf.write(str(path), np.concatenate(parts), sr, format="WAV", subtype="PCM_16")
+        chime_files[rising] = path
+    return chime_files
+
+
+def play_chime(chime_files: dict[bool, Path], rising: bool) -> None:
+    if not PLAY_CHIMES:
+        return
+    path = chime_files.get(rising)
+    if path is None or not path.exists():
+        return
+    player = shutil.which("pw-play") or shutil.which("aplay")
+    if not player:
+        return
+    env = os.environ.copy()
+    env["PIPEWIRE_LATENCY"] = "256/24000"
+    _spawn_and_reap([player, str(path)], env=env)
+
+
+def find_deck_hidraw() -> str | None:
+    """Locate the Valve Steam Deck HID input2 interface safely by VID:PID (28DE:1205)."""
+    # Prefer strict sysfs VID:PID matching first so legacy USB Steam Controllers cannot false-match.
+    for uevent_path in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
+        try:
+            text = Path(uevent_path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        hid_id = fields.get("HID_ID", "").upper()
+        hid_phys = fields.get("HID_PHYS", "")
+        if hid_id == STEAM_DECK_HID_ID and hid_phys.endswith("/input2"):
+            dev_name = Path(uevent_path).parent.parent.name
+            dev_path = f"/dev/{dev_name}"
+            if os.path.exists(dev_path):
+                return dev_path
+
+    by_id_matches = sorted(glob.glob("/dev/input/by-id/usb-Valve_Software_Steam_Controller_*-if02-hidraw"))
+    for link in by_id_matches:
+        real = os.path.realpath(link)
+        if os.path.exists(real):
+            return real
+    return None
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3000 <= code <= 0x30FF  # CJK symbols/punctuation, Hiragana, Katakana
+        or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+        or 0x3400 <= code <= 0x4DBF  # CJK Extension A
+        or 0xAC00 <= code <= 0xD7AF  # Hangul
+        or 0xFF00 <= code <= 0xFFEF  # Fullwidth ASCII/punctuation
+    )
+
+
+def _needs_trailing_space(text: str) -> bool:
+    """Append a space after Latin/Western text so consecutive phrases flow cleanly; skip after CJK."""
+    if not text:
+        return False
+    last = text[-1]
+    if last.isspace() or _is_cjk_char(last):
+        return False
+    cat = unicodedata.category(last)
+    return cat.startswith(("L", "N", "P"))
+
+
+def decode_deck_button(pkt: bytes, button: str) -> bool | None:
+    """Return pressed state for a Steam Deck button from a 64-byte HID input2 report, or None if unrelated."""
+    if len(pkt) < 16 or pkt[2] != 0x09 or pkt[3] != 0x40:
+        return None
+    mapping = DECK_BUTTON_MAP.get(button)
+    if mapping is None:
+        return None
+    byte_idx, bit_mask = mapping
+    return bool(pkt[byte_idx] & bit_mask)
+
+
+def build_chinese_converter(variant: str):
+    """Build an OpenCC converter (e.g. 's2twp', 's2tw', 's2t') or return None if disabled."""
+    if not variant or variant in ("none", "off", "0", "false"):
+        return None
+    if OpenCC is None:
+        logger.warning("DICTATION_CHINESE_VARIANT=%s requested, but opencc is not installed", variant)
+        return None
+    try:
+        return OpenCC(variant)
+    except Exception as exc:
+        logger.warning("Failed to initialize OpenCC(%s): %s", variant, exc)
+        return None
+
+
+def convert_chinese(text: str, converter) -> str:
+    if converter is None or not text:
+        return text
+    return converter.convert(text)
+
+
+def format_preview_text(raw: str, converter=None, max_chars: int = 90) -> str:
+    """Normalize ALL-CAPS English from streaming models, apply OpenCC, and keep the newest spoken tail."""
+    text = " ".join(raw.strip().split())
+    if not text:
+        return ""
+    if any("A" <= c <= "Z" for c in text) and not any("a" <= c <= "z" for c in text):
+        text = text.lower()
+    text = convert_chinese(text, converter)
+    if max_chars > 0 and len(text) > max_chars:
+        return "…" + text[-(max_chars - 1) :]
+    return text
+
+
+class HudOverlay:
+    """Native Qt6/KDE LayerShell floating HUD pill (never steals keyboard focus).
+
+    When idle_close_sec > 0 (default 60s), qml6 is spawned lazily on first show and
+    terminated after remaining hidden for idle_close_sec so idle RAM drops to 0 MB.
+    """
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        enabled: bool = ENABLE_HUD,
+        idle_close_sec: float = HUD_IDLE_CLOSE_SEC,
+    ) -> None:
+        self.state_path = runtime_dir / "hud_state.json"
+        self.enabled = enabled
+        self.idle_close_sec = max(0.0, idle_close_sec)
+        self.proc: subprocess.Popen | None = None
+        self._qml_bin: str | None = None
+        self._can_spawn = False
+        self._lock = threading.Lock()
+        self._hide_timer: threading.Timer | None = None
+        self._idle_close_timer: threading.Timer | None = None
+        self._expected_exits: set[int] = set()
+        self._last_payload: tuple[bool, str, str, str] | None = None
+        self._closing = False
+
+    def _watch_stderr_and_exit(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stderr is not None:
+                for raw_line in proc.stderr:
+                    line = raw_line.decode(errors="ignore").strip()
+                    if line:
+                        logger.debug("HUD stderr: %s", line)
+            rc = proc.wait()
+            with self._lock:
+                expected = proc.pid in self._expected_exits
+                self._expected_exits.discard(proc.pid)
+                if self.proc is proc:
+                    self.proc = None
+            if not self._closing and not expected:
+                logger.warning("Floating HUD exited unexpectedly (rc=%s); falling back to notifications", rc)
+                self.enabled = False
+        except Exception:
+            pass
+
+    def _spawn_proc_locked(self) -> None:
+        """Spawn qml6 process; caller must hold self._lock."""
+        if not self._can_spawn or self._closing or self.proc is not None or not self._qml_bin:
+            return
+        env = os.environ.copy()
+        env["QML_XHR_ALLOW_FILE_READ"] = "1"
+        if env.get("WAYLAND_DISPLAY"):
+            env.setdefault("QT_QPA_PLATFORM", "wayland")
+        try:
+            proc = subprocess.Popen(
+                [self._qml_bin, "--transparent", "--quiet", str(HUD_QML_PATH), "--", str(self.state_path)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            self.proc = proc
+            threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
+            logger.info("Floating Wayland LayerShell HUD started (pid=%d)", proc.pid)
+        except OSError as exc:
+            logger.warning("Failed to start HUD overlay: %s", exc)
+            self.enabled = False
+            self._can_spawn = False
+
+    def _terminate_proc(self, proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _on_idle_close(self) -> None:
+        proc: subprocess.Popen | None = None
+        with self._lock:
+            self._idle_close_timer = None
+            if self._closing or (self._last_payload is not None and self._last_payload[0]):
+                return
+            if self.proc is not None:
+                proc = self.proc
+                self.proc = None
+                self._expected_exits.add(proc.pid)
+        if proc is not None:
+            self._terminate_proc(proc)
+            logger.info("Closed idle HUD overlay to reclaim RAM")
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        qml_bin = shutil.which("qml6")
+        if not qml_bin or not HUD_QML_PATH.is_file():
+            logger.info("Qt6 HUD disabled (qml6 or hud_overlay.qml not found)")
+            self.enabled = False
+            return
+        if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+            logger.info("Qt6 HUD disabled (no WAYLAND_DISPLAY or DISPLAY)")
+            self.enabled = False
+            return
+
+        self._qml_bin = qml_bin
+        self._can_spawn = True
+        self.update(visible=False, state="idle", text="", hint="")
+        if self.idle_close_sec <= 0:
+            with self._lock:
+                self._spawn_proc_locked()
+        else:
+            logger.info("Floating HUD ready in lazy low-RAM mode (idle close=%.0fs)", self.idle_close_sec)
+
+    def update(self, visible: bool, state: str, text: str = "", hint: str = "", auto_clear_sec: float = 0.0) -> None:
+        if not self.enabled or self._closing:
+            return
+        payload = (visible, state, text, hint)
+        with self._lock:
+            if self._closing:
+                return
+            if self._hide_timer is not None:
+                self._hide_timer.cancel()
+                self._hide_timer = None
+            if visible and self._idle_close_timer is not None:
+                self._idle_close_timer.cancel()
+                self._idle_close_timer = None
+            if payload != self._last_payload:
+                self._last_payload = payload
+                tmp = self.state_path.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps({"visible": visible, "state": state, "text": text, "hint": hint}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, self.state_path)
+            if visible and self._can_spawn and self.proc is None:
+                self._spawn_proc_locked()
+            if not visible and self._can_spawn and self.idle_close_sec > 0 and self.proc is not None:
+                if self._idle_close_timer is not None:
+                    self._idle_close_timer.cancel()
+                t_idle = threading.Timer(self.idle_close_sec, self._on_idle_close)
+                t_idle.daemon = True
+                self._idle_close_timer = t_idle
+                t_idle.start()
+            if auto_clear_sec > 0:
+                t = threading.Timer(auto_clear_sec, self._on_auto_clear)
+                t.daemon = True
+                self._hide_timer = t
+                t.start()
+
+    def _on_auto_clear(self) -> None:
+        with self._lock:
+            self._hide_timer = None
+        self.update(visible=False, state="idle", text="", hint="")
+
+    def close(self) -> None:
+        self._closing = True
+        proc: subprocess.Popen | None = None
+        with self._lock:
+            if self._hide_timer is not None:
+                self._hide_timer.cancel()
+                self._hide_timer = None
+            if self._idle_close_timer is not None:
+                self._idle_close_timer.cancel()
+                self._idle_close_timer = None
+            if self.proc is not None:
+                proc = self.proc
+                self.proc = None
+                self._expected_exits.add(proc.pid)
+        if proc is not None:
+            self._terminate_proc(proc)
+        self.state_path.unlink(missing_ok=True)
+
+
+class StreamingPreviewer:
+    """Stage-1 streaming previewer supporting Streaming Paraformer (preferred) or Zipformer INT8."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        hud: HudOverlay,
+        enabled: bool = ENABLE_LIVE_PREVIEW,
+        converter=None,
+    ) -> None:
+        self.model_dir = model_dir
+        self.hud = hud
+        self.enabled = enabled
+        self.converter = converter
+        self.recognizer: sherpa_onnx.OnlineRecognizer | None = None
+        self.queue: queue.Queue[tuple[int, object] | None] = queue.Queue(maxsize=96)
+        self.thread: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._active = False
+        self._last_text = ""
+
+    @property
+    def last_text(self) -> str:
+        with self._lock:
+            return self._last_text
+
+    def _load_recognizer(self) -> sherpa_onnx.OnlineRecognizer | None:
+        tokens = self.model_dir / "tokens.txt"
+        if not tokens.is_file():
+            return None
+
+        # 1. Streaming Paraformer Bilingual zh-en (INT8 preferred, FP32 fallback)
+        para_enc = self.model_dir / "encoder.int8.onnx"
+        para_dec = self.model_dir / "decoder.int8.onnx"
+        if not (para_enc.is_file() and para_dec.is_file()):
+            para_enc = self.model_dir / "encoder.onnx"
+            para_dec = self.model_dir / "decoder.onnx"
+        if para_enc.is_file() and para_dec.is_file():
+            return sherpa_onnx.OnlineRecognizer.from_paraformer(
+                tokens=str(tokens),
+                encoder=str(para_enc),
+                decoder=str(para_dec),
+                num_threads=PREVIEW_THREADS,
+                provider="cpu",
+                decoding_method="greedy_search",
+            )
+
+        # 2. Streaming Zipformer Bilingual zh-en fallback
+        zip_enc = self.model_dir / "encoder-epoch-99-avg-1.int8.onnx"
+        zip_dec = self.model_dir / "decoder-epoch-99-avg-1.int8.onnx"
+        zip_join = self.model_dir / "joiner-epoch-99-avg-1.int8.onnx"
+        if zip_enc.is_file() and zip_dec.is_file() and zip_join.is_file():
+            return sherpa_onnx.OnlineRecognizer.from_transducer(
+                tokens=str(tokens),
+                encoder=str(zip_enc),
+                decoder=str(zip_dec),
+                joiner=str(zip_join),
+                num_threads=PREVIEW_THREADS,
+                provider="cpu",
+                decoding_method="greedy_search",
+            )
+        return None
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        t0 = time.perf_counter()
+        self.recognizer = self._load_recognizer()
+        if self.recognizer is None:
+            logger.info("No streaming preview model found in %s; Stage-1 live preview disabled", self.model_dir)
+            self.enabled = False
+            return
+        logger.info(
+            "Loaded Stage-1 streaming previewer (%s) in %.2fs | threads=%d",
+            self.model_dir.name,
+            time.perf_counter() - t0,
+            PREVIEW_THREADS,
+        )
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def set_active(self, active: bool) -> None:
+        with self._lock:
+            self._active = active
+            self._generation += 1
+            self._last_text = ""
+            gen = self._generation
+        self._clear_and_enqueue_reset(gen)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._last_text = ""
+            gen = self._generation
+        self._clear_and_enqueue_reset(gen)
+
+    def _clear_and_enqueue_reset(self, gen: int) -> None:
+        if not self.enabled or self.recognizer is None:
+            return
+        while not self.queue.empty():
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self.queue.put_nowait((gen, "RESET"))
+        except queue.Full:
+            pass
+
+    def push_audio(self, samples: np.ndarray) -> None:
+        if not self.enabled or self.recognizer is None:
+            return
+        with self._lock:
+            if not self._active:
+                return
+            gen = self._generation
+        try:
+            self.queue.put_nowait((gen, samples))
+        except queue.Full:
+            pass
+
+    def _is_current(self, gen: int) -> bool:
+        with self._lock:
+            return self._active and gen == self._generation
+
+    def _loop(self) -> None:
+        assert self.recognizer is not None
+        stream = self.recognizer.create_stream()
+        stream_gen = -1
+        frames_since_decode = 0
+        while not self.stop_event.is_set():
+            try:
+                item = self.queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            gen, payload = item
+            if isinstance(payload, str) and payload == "RESET":
+                stream = self.recognizer.create_stream()
+                stream_gen = gen
+                frames_since_decode = 0
+                continue
+            if not self._is_current(gen):
+                continue
+            if stream_gen != gen:
+                stream = self.recognizer.create_stream()
+                stream_gen = gen
+                frames_since_decode = 0
+            if isinstance(payload, np.ndarray):
+                stream.accept_waveform(SAMPLE_RATE, payload)
+                frames_since_decode += 1
+                if frames_since_decode >= 3 or self.queue.empty():
+                    frames_since_decode = 0
+                    while self.recognizer.is_ready(stream):
+                        if not self._is_current(gen):
+                            break
+                        self.recognizer.decode_stream(stream)
+                    if not self._is_current(gen):
+                        continue
+                    preview = format_preview_text(self.recognizer.get_result(stream), self.converter)
+                    if preview:
+                        with self._lock:
+                            if self._active and gen == self._generation and preview != self._last_text:
+                                self._last_text = preview
+                                self.hud.update(visible=True, state="listening", text=preview)
+
+    def close(self) -> None:
+        self.set_active(False)
+        self.stop_event.set()
+        while not self.queue.empty():
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+
+
+class ContinuousDictationDaemon:
+    def __init__(
+        self,
+        button: str,
+        mode: str,
+        server_url: str,
+        vad_model: Path,
+        warm_mic: bool = WARM_MIC,
+        preload_button: str = DEFAULT_PRELOAD_BUTTON,
+    ) -> None:
+        btn = button.upper()
+        if btn not in VALID_BUTTONS:
+            raise ValueError(f"Unsupported button {button!r}; choose from {VALID_BUTTONS}")
+        preload_btn = preload_button.upper()
+        if preload_btn not in VALID_BUTTONS:
+            raise ValueError(f"Unsupported preload_button {preload_button!r}; choose from {VALID_BUTTONS}")
+        self.button = btn
+        self.preload_button = preload_btn if preload_btn != btn else "NONE"
+        self.mode = mode
+        self.server_url = server_url.rstrip("/")
+        self.vad_model = vad_model
+        self.warm_mic = warm_mic
+        self.idle_mic_close_sec = IDLE_MIC_CLOSE_SEC
+        self.auto_stop_silence_sec = AUTO_STOP_SILENCE_SEC
+
+        self.runtime_dir, self._owns_runtime_dir = _get_runtime_dir()
+        self.pid_file = self.runtime_dir / "dictation.pid"
+        self.chime_files = prepare_chimes(self.runtime_dir)
+        self.zh_converter = build_chinese_converter(CHINESE_VARIANT)
+        if self.zh_converter is not None:
+            logger.info("Chinese script conversion enabled: %s", CHINESE_VARIANT)
+        self.hud = HudOverlay(self.runtime_dir, enabled=ENABLE_HUD)
+        self.previewer = StreamingPreviewer(
+            PREVIEW_MODEL_DIR,
+            self.hud,
+            enabled=ENABLE_LIVE_PREVIEW,
+            converter=self.zh_converter,
+        )
+
+        self.stop_event = threading.Event()
+        self.cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self.active = False
+        self.state_lock = threading.Lock()
+        self.preroll: collections.deque[np.ndarray] = collections.deque(maxlen=max(1, PREROLL_FRAMES))
+        self._speech_preroll: collections.deque[np.ndarray] = collections.deque(maxlen=8)
+        self._in_speech = False
+        self._pending_segments = 0
+        self.flush_requested = False
+        self._mic_wake_event = threading.Event()
+        self._last_dictation_end: float = 0.0
+        self._last_speech_ts: float = 0.0
+
+        # On-demand capture thread controls (when warm_mic=False)
+        self.ondemand_thread: threading.Thread | None = None
+        self.ondemand_stop = threading.Event()
+
+        self.segment_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=16)
+        self.kbd = UInputPasteKeyboard()
+        self.clipboard = ClipboardBackend()
+        self.http = httpx.Client(timeout=60.0)
+        self._restore_timer: threading.Timer | None = None
+        self._saved_clip: str | None = None
+        self._clip_lock = threading.Lock()
+        self._last_pasted_len: int = 0
+        self._warmup_lock = threading.Lock()
+        self._warmup_in_flight = False
+
+        vad_cfg = sherpa_onnx.VadModelConfig(
+            silero_vad=sherpa_onnx.SileroVadModelConfig(
+                model=str(self.vad_model),
+                threshold=VAD_THRESHOLD,
+                min_silence_duration=MIN_SILENCE_SEC,
+                min_speech_duration=MIN_SPEECH_SEC,
+                window_size=WINDOW_SIZE,
+                max_speech_duration=20.0,
+            ),
+            sample_rate=SAMPLE_RATE,
+            num_threads=1,
+            provider="cpu",
+        )
+        if not vad_cfg.validate():
+            raise RuntimeError(f"Invalid Silero VAD config for {self.vad_model}")
+        self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
+
+    def _enqueue_segment(self, samples: np.ndarray) -> int:
+        """Enqueue an audio segment, evicting the oldest if full. Returns number of evicted items."""
+        evicted = 0
+        while True:
+            try:
+                self.segment_queue.put_nowait(samples)
+                return evicted
+            except queue.Full:
+                try:
+                    self.segment_queue.get_nowait()
+                    evicted += 1
+                    logger.warning("ASR queue full; evicted oldest pending segment")
+                except queue.Empty:
+                    return evicted
+
+    def _feed_active_frame(self, samples: np.ndarray) -> None:
+        """Feed a frame to Silero VAD, update live speaking feedback, and gate Stage-1 preview."""
+        self.vad.accept_waveform(samples)
+        speech_now = self.vad.is_speech_detected()
+        was_in_speech = self._in_speech
+        if speech_now:
+            self._last_speech_ts = time.monotonic()
+            if not was_in_speech:
+                self._in_speech = True
+                if self.previewer.enabled:
+                    for pre in self._speech_preroll:
+                        self.previewer.push_audio(pre)
+                    self._speech_preroll.clear()
+                else:
+                    self.hud.update(visible=True, state="speaking", text="", hint="Hearing you...")
+            if self.previewer.enabled:
+                self.previewer.push_audio(samples)
+        else:
+            self._in_speech = False
+            if self.previewer.enabled:
+                self._speech_preroll.append(samples)
+        self._drain_vad_segments()
+        if was_in_speech and not speech_now and not self.previewer.enabled and self._pending_segments == 0:
+            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
+            self.hud.update(visible=True, state="listening", text="", hint=hint)
+
+    def _drain_vad_segments(self) -> None:
+        while not self.vad.empty():
+            samples = np.array(self.vad.front.samples, dtype=np.float32)
+            self.vad.pop()
+            if len(samples) >= int(SAMPLE_RATE * 0.2):
+                last_preview = self.previewer.last_text
+                self.previewer.reset()
+                self._in_speech = False
+                self._speech_preroll.clear()
+                evicted = self._enqueue_segment(samples)
+                self._pending_segments = max(0, self._pending_segments - evicted) + 1
+                busy_label = last_preview or ("Polishing..." if self.previewer.enabled else "Transcribing...")
+                self.hud.update(visible=True, state="polishing", text=busy_label)
+
+    def _trigger_model_warmup(self, show_ready_toast: bool = False) -> None:
+        """Hot-load the ASR model asynchronously so loading overlaps with speaking."""
+        with self._warmup_lock:
+            if self._warmup_in_flight:
+                return
+            self._warmup_in_flight = True
+
+        warmup_done = False
+        shown_loading = False
+
+        def _show_loading_hint() -> None:
+            nonlocal shown_loading
+            with self._warmup_lock:
+                if warmup_done or self.stop_event.is_set():
+                    return
+                with self.state_lock:
+                    still_active = self.active
+                    in_speech = self._in_speech
+                    pending = self._pending_segments
+                if in_speech or pending > 0:
+                    return
+                if not show_ready_toast and not still_active:
+                    return
+                shown_loading = True
+                hint = (
+                    "Loading ASR model... (speak anytime)"
+                    if still_active
+                    else "Loading ASR model..."
+                )
+                self.hud.update(visible=True, state="loading", text="", hint=hint)
+
+        loading_timer = threading.Timer(0.35, _show_loading_hint)
+        loading_timer.daemon = True
+        loading_timer.start()
+
+        def _run() -> None:
+            nonlocal warmup_done
+            try:
+                resp = httpx.post(f"{self.server_url}/v1/models/load", timeout=60.0)
+                resp.raise_for_status()
+                data = resp.json()
+                already = bool(data.get("already_loaded"))
+                if not already:
+                    logger.info(
+                        "ASR model hot-loaded in %ss (rss=%s MB)",
+                        data.get("load_seconds"),
+                        data.get("current_rss_mb"),
+                    )
+                loading_timer.cancel()
+                with self._warmup_lock:
+                    warmup_done = True
+                    was_shown = shown_loading
+                with self.state_lock:
+                    still_active = self.active
+                    in_speech = self._in_speech
+                    pending = self._pending_segments
+                if still_active and was_shown and not in_speech and pending == 0:
+                    hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
+                    self.hud.update(visible=True, state="listening", text="", hint=hint)
+                elif show_ready_toast and not still_active and not in_speech and pending == 0:
+                    label = "ASR ready" if already else f"ASR ready ({data.get('load_seconds', 0)}s)"
+                    self.hud.update(visible=True, state="committed", text=label, auto_clear_sec=1.2)
+                elif was_shown and not still_active and not in_speech and pending == 0:
+                    self.hud.update(visible=False, state="idle", text="", hint="")
+            except Exception as exc:
+                loading_timer.cancel()
+                with self._warmup_lock:
+                    warmup_done = True
+                    was_shown = shown_loading
+                logger.warning("ASR model hot-load failed: %s", exc)
+                with self.state_lock:
+                    in_speech = self._in_speech
+                    pending = self._pending_segments
+                if (was_shown or show_ready_toast) and not in_speech and pending == 0:
+                    self.hud.update(visible=True, state="error", text="ASR load failed", auto_clear_sec=2.5)
+                if show_ready_toast and not self.hud.enabled:
+                    notify("Deckvox", f"ASR load failed: {exc}")
+            finally:
+                with self._warmup_lock:
+                    self._warmup_in_flight = False
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def start_dictation(self) -> None:
+        changed = False
+        with self.state_lock:
+            if not self.active:
+                self.vad.reset()
+                self._in_speech = False
+                self._speech_preroll.clear()
+                self._last_speech_ts = time.monotonic()
+                self.previewer.set_active(True)
+                if self.warm_mic:
+                    for frame in self.preroll:
+                        self._feed_active_frame(frame)
+                    self.preroll.clear()
+                    self._mic_wake_event.set()
+                else:
+                    self.ondemand_stop.clear()
+                    self.ondemand_thread = threading.Thread(target=self._ondemand_capture_loop, daemon=True)
+                    self.ondemand_thread.start()
+                self.flush_requested = False
+                self.active = True
+                changed = True
+        if changed:
+            logger.info("Dictation ON")
+            self._trigger_model_warmup(show_ready_toast=False)
+            play_chime(self.chime_files, rising=True)
+            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
+            self.hud.update(visible=True, state="listening", text="", hint=hint)
+            if not self.hud.enabled:
+                notify("Dictation ON", hint)
+
+    def stop_dictation(self, reason: str = "manual") -> None:
+        changed = False
+        thread_to_join: threading.Thread | None = None
+        with self.state_lock:
+            if self.active:
+                self.active = False
+                self._in_speech = False
+                self._speech_preroll.clear()
+                self._last_dictation_end = time.monotonic()
+                self.previewer.set_active(False)
+                if self.warm_mic:
+                    self.flush_requested = True
+                else:
+                    self.ondemand_stop.set()
+                    thread_to_join = self.ondemand_thread
+                    self.ondemand_thread = None
+                changed = True
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=3.0)
+        if changed:
+            logger.info("Dictation OFF (%s)", reason)
+            play_chime(self.chime_files, rising=False)
+            with self.state_lock:
+                has_pending = self._pending_segments > 0 or not self.segment_queue.empty()
+            if not has_pending:
+                if reason == "auto_silence":
+                    self.hud.update(visible=True, state="command", text="⏸ Paused (idle silence)", auto_clear_sec=1.5)
+                else:
+                    self.hud.update(visible=False, state="idle", text="", hint="")
+            if not self.hud.enabled:
+                notify("Dictation OFF", "Paused (idle silence)" if reason == "auto_silence" else "Paused")
+
+    def toggle_dictation(self) -> None:
+        with self.state_lock:
+            is_active = self.active
+        if is_active:
+            self.stop_dictation()
+        else:
+            self.start_dictation()
+
+    def _spawn_pw_record(self) -> subprocess.Popen | None:
+        pw_record = shutil.which("pw-record")
+        if not pw_record:
+            logger.error("'pw-record' not found on PATH; cannot capture microphone audio")
+            return None
+        env = os.environ.copy()
+        env["PIPEWIRE_LATENCY"] = f"{WINDOW_SIZE}/{SAMPLE_RATE}"
+        try:
+            return subprocess.Popen(
+                [pw_record, f"--rate={SAMPLE_RATE}", "--channels=1", "--format=s16", "-"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            logger.error("Failed to start pw-record: %s", exc)
+            return None
+
+    def _ondemand_capture_loop(self) -> None:
+        proc = self._spawn_pw_record()
+        if proc is None or proc.stdout is None:
+            return
+        fd = proc.stdout.fileno()
+        bytes_per_window = WINDOW_SIZE * 2
+        buf = bytearray()
+        try:
+            while not self.ondemand_stop.is_set() and not self.stop_event.is_set():
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if not r:
+                    continue
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while len(buf) >= bytes_per_window:
+                    raw = bytes(buf[:bytes_per_window])
+                    del buf[:bytes_per_window]
+                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    with self.state_lock:
+                        self._feed_active_frame(samples)
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.kill()
+            with self.state_lock:
+                self.vad.flush()
+                self._drain_vad_segments()
+
+    def _warm_audio_reader_loop(self) -> None:
+        bytes_per_window = WINDOW_SIZE * 2
+        if self.idle_mic_close_sec > 0:
+            logger.info(
+                "Warm PipeWire mic stream in lazy idle-close mode (auto-close after %.0fs idle)",
+                self.idle_mic_close_sec,
+            )
+        while not self.stop_event.is_set():
+            if self.idle_mic_close_sec > 0:
+                while not self.stop_event.is_set():
+                    with self.state_lock:
+                        if self.active:
+                            break
+                    self._mic_wake_event.wait(timeout=0.5)
+                    self._mic_wake_event.clear()
+                if self.stop_event.is_set():
+                    break
+
+            proc = self._spawn_pw_record()
+            if proc is None or proc.stdout is None:
+                time.sleep(2.0)
+                continue
+            fd = proc.stdout.fileno()
+            buf = bytearray()
+            logger.info("Warm low-latency PipeWire mic stream ready (%d ms pre-roll)", PREROLL_FRAMES * 32)
+            closed_for_idle = False
+            try:
+                while not self.stop_event.is_set():
+                    r, _, _ = select.select([fd], [], [], 0.1)
+                    if not r:
+                        with self.state_lock:
+                            if self.flush_requested:
+                                self.flush_requested = False
+                                self.vad.flush()
+                                self._drain_vad_segments()
+                            elif (
+                                not self.active
+                                and self.idle_mic_close_sec > 0
+                                and self._last_dictation_end > 0
+                                and (time.monotonic() - self._last_dictation_end) >= self.idle_mic_close_sec
+                            ):
+                                self.preroll.clear()
+                                self._mic_wake_event.clear()
+                                closed_for_idle = True
+                                break
+                        continue
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while len(buf) >= bytes_per_window:
+                        raw = bytes(buf[:bytes_per_window])
+                        del buf[:bytes_per_window]
+                        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                        with self.state_lock:
+                            if self.active:
+                                self._feed_active_frame(samples)
+                            else:
+                                if self.flush_requested:
+                                    self.flush_requested = False
+                                    self.vad.flush()
+                                    self._drain_vad_segments()
+                                elif (
+                                    self.idle_mic_close_sec > 0
+                                    and self._last_dictation_end > 0
+                                    and (time.monotonic() - self._last_dictation_end) >= self.idle_mic_close_sec
+                                ):
+                                    self.preroll.clear()
+                                    self._mic_wake_event.clear()
+                                    closed_for_idle = True
+                                    break
+                                self.preroll.append(samples)
+                    if closed_for_idle:
+                        break
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+            if closed_for_idle:
+                logger.info("Closed idle PipeWire mic stream (Bluetooth A2DP & power saved)")
+            elif not self.stop_event.is_set():
+                time.sleep(1.0)
+
+    def _restore_clipboard_later(self) -> None:
+        with self._clip_lock:
+            saved = self._saved_clip
+            self._saved_clip = None
+            self._restore_timer = None
+        if saved is not None:
+            self.clipboard.set_text(saved)
+
+    def _run_single_voice_action(self, action: voice_commands.VoiceAction) -> bool:
+        """Execute one VoiceAction. Returns True if dictation stop was requested."""
+        if action.kind == "stop_dictation":
+            self.cmd_queue.put("stop")
+            return True
+        if not self.kbd.available:
+            logger.warning("Cannot execute voice command %r without /dev/uinput", action.label)
+            return False
+        if action.kind == "key":
+            self.kbd.send_key(action.key, ctrl=action.ctrl, shift=action.shift, repeat=action.repeat)
+            if action.key == "backspace" and not action.ctrl:
+                self._last_pasted_len = max(0, self._last_pasted_len - action.repeat)
+            else:
+                self._last_pasted_len = 0
+        elif action.kind == "delete_last":
+            if 0 < self._last_pasted_len <= 120:
+                self.kbd.send_key("backspace", repeat=self._last_pasted_len)
+            else:
+                self.kbd.send_key("z", ctrl=True)
+            self._last_pasted_len = 0
+        elif action.kind == "clear_all":
+            self.kbd.send_key("a", ctrl=True)
+            time.sleep(0.03)
+            self.kbd.send_key("backspace")
+            self._last_pasted_len = 0
+        elif action.kind == "copy_all":
+            self.kbd.send_key("a", ctrl=True)
+            time.sleep(0.03)
+            self.kbd.send_key("c", ctrl=True)
+        elif action.kind == "delete_line":
+            self.kbd.send_key("end")
+            time.sleep(0.02)
+            self.kbd.send_key("home", shift=True)
+            time.sleep(0.02)
+            self.kbd.send_key("backspace")
+            self._last_pasted_len = 0
+        return False
+
+    def _execute_voice_actions(self, actions: list[voice_commands.VoiceAction]) -> None:
+        labels = [convert_chinese(a.label, self.zh_converter) for a in actions]
+        summary = " → ".join(labels)
+        logger.info("Voice command: %s", summary)
+
+        stopped = False
+        for idx, action in enumerate(actions):
+            if idx > 0:
+                # Short inter-step delay so target apps finish Ctrl+C / Ctrl+A before the next keystroke
+                time.sleep(0.045)
+            if self._run_single_voice_action(action):
+                stopped = True
+                break
+
+        if stopped:
+            return
+
+        with self.state_lock:
+            still_active = self.active
+            in_speech = self._in_speech
+        if not in_speech:
+            self.hud.update(
+                visible=True,
+                state="command",
+                text=summary,
+                auto_clear_sec=0.0 if still_active else 1.2,
+            )
+
+    def _paste_text(self, text: str) -> None:
+        is_pure_punct = bool(text) and all(
+            unicodedata.category(ch).startswith("P") or ch in "\n\r\t" for ch in text
+        )
+        out_text = text if is_pure_punct else (text + (" " if _needs_trailing_space(text) else ""))
+        with self._clip_lock:
+            if self._restore_timer is not None:
+                self._restore_timer.cancel()
+                self._restore_timer = None
+            elif RESTORE_CLIPBOARD:
+                self._saved_clip = self.clipboard.get_text_if_plain()
+
+        if not self.clipboard.set_text(out_text):
+            logger.warning("No clipboard backend available; transcript: %s", out_text)
+            return
+
+        if not self.kbd.available:
+            logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
+            return
+
+        time.sleep(0.03)
+        try:
+            self.kbd.send_paste(with_shift=PASTE_WITH_SHIFT)
+            self._last_pasted_len = len(out_text)
+        except Exception as exc:
+            logger.warning("uinput paste failed: %s", exc)
+            return
+
+        if RESTORE_CLIPBOARD:
+            with self._clip_lock:
+                if self._saved_clip is not None:
+                    timer = threading.Timer(0.35, self._restore_clipboard_later)
+                    timer.daemon = True
+                    self._restore_timer = timer
+                    timer.start()
+
+    def _transcribe_worker(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                samples = self.segment_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if samples is None:
+                break
+            pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            try:
+                resp = self.http.post(
+                    f"{self.server_url}/v1/audio/transcriptions/pcm16",
+                    content=pcm16,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                raw_text = (data.get("text") or "").strip()
+                if raw_text:
+                    if ENABLE_VOICE_COMMANDS:
+                        actions = voice_commands.parse_voice_commands(raw_text)
+                        if not actions and self.zh_converter is not None:
+                            actions = voice_commands.parse_voice_commands(convert_chinese(raw_text, self.zh_converter))
+                        if actions:
+                            with self.state_lock:
+                                self._pending_segments = max(0, self._pending_segments - 1)
+                                self._last_speech_ts = time.monotonic()
+                            self._execute_voice_actions(actions)
+                            continue
+                        text = convert_chinese(voice_commands.apply_spoken_punctuation(raw_text), self.zh_converter)
+                    else:
+                        text = convert_chinese(raw_text, self.zh_converter)
+
+                    logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
+                    self._paste_text(text)
+                    with self.state_lock:
+                        self._pending_segments = max(0, self._pending_segments - 1)
+                        self._last_speech_ts = time.monotonic()
+                        still_active = self.active
+                        in_speech = self._in_speech
+                    if not in_speech:
+                        if still_active:
+                            self.hud.update(visible=True, state="committed", text=text)
+                        else:
+                            self.hud.update(visible=True, state="committed", text=text, auto_clear_sec=1.2)
+                else:
+                    with self.state_lock:
+                        self._pending_segments = max(0, self._pending_segments - 1)
+                        still_active = self.active
+                        in_speech = self._in_speech
+                    if not in_speech:
+                        if still_active:
+                            self.hud.update(visible=True, state="listening", text="", hint="Listening...")
+                        else:
+                            self.hud.update(visible=False, state="idle", text="", hint="")
+            except Exception as exc:
+                logger.error("ASR request error: %s", exc)
+                with self.state_lock:
+                    self._pending_segments = max(0, self._pending_segments - 1)
+                self.hud.update(visible=True, state="error", text=f"ASR error: {exc}", auto_clear_sec=2.5)
+                if not self.hud.enabled:
+                    notify("Dictation Error", f"Voice server error: {exc}")
+
+    def _hid_watcher_loop(self) -> None:
+        if self.button == "NONE" and self.preload_button == "NONE":
+            logger.info("Hardware HID trigger disabled (--button none); listening for SIGUSR1/SIGUSR2")
+            return
+
+        was_pressed = False
+        preload_was_pressed = False
+        last_toggle_ts = 0.0
+        last_preload_ts = 0.0
+
+        while not self.stop_event.is_set():
+            dev_path = find_deck_hidraw()
+            if not dev_path:
+                time.sleep(2.0)
+                continue
+            try:
+                fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                logger.warning("Cannot open %s: %s", dev_path, exc)
+                time.sleep(2.0)
+                continue
+
+            extra = f" + preload={self.preload_button}" if self.preload_button != "NONE" else ""
+            logger.info("Watching Steam Deck %s on %s (mode=%s%s)", self.button, dev_path, self.mode, extra)
+            try:
+                while not self.stop_event.is_set():
+                    r, _, _ = select.select([fd], [], [], 0.25)
+                    if not r:
+                        continue
+                    pkt = os.read(fd, 64)
+                    if not pkt:
+                        break
+                    now = time.monotonic()
+                    if self.button != "NONE":
+                        pressed = decode_deck_button(pkt, self.button)
+                        if pressed is not None:
+                            if self.mode == "toggle":
+                                if pressed and not was_pressed and (now - last_toggle_ts) > 0.35:
+                                    last_toggle_ts = now
+                                    self.cmd_queue.put("toggle")
+                            else:
+                                if pressed and not was_pressed:
+                                    self.cmd_queue.put("start")
+                                elif not pressed and was_pressed:
+                                    self.cmd_queue.put("stop")
+                            was_pressed = pressed
+                    if self.preload_button != "NONE":
+                        p_pressed = decode_deck_button(pkt, self.preload_button)
+                        if p_pressed is not None:
+                            if p_pressed and not preload_was_pressed and (now - last_preload_ts) > 0.5:
+                                last_preload_ts = now
+                                self.cmd_queue.put("preload")
+                            preload_was_pressed = p_pressed
+            except OSError as exc:
+                logger.warning("HID read error (%s); reconnecting...", exc)
+                time.sleep(1.0)
+            finally:
+                if self.mode == "hold" and was_pressed:
+                    self.cmd_queue.put("stop")
+                was_pressed = False
+                preload_was_pressed = False
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _handle_signal(self, signum: int, _frame: object) -> None:
+        # Strictly async-signal-safe: never acquire locks or spawn processes inside signal handlers.
+        if signum == signal.SIGUSR1:
+            self.cmd_queue.put("toggle")
+        elif signum == signal.SIGUSR2:
+            self.cmd_queue.put("stop")
+        else:
+            self.cmd_queue.put("quit")
+
+    def _check_auto_stop_silence(self) -> None:
+        if self.auto_stop_silence_sec <= 0 or self.mode != "toggle":
+            return
+        should_stop = False
+        with self.state_lock:
+            if (
+                self.active
+                and not self._in_speech
+                and self._pending_segments == 0
+                and self._last_speech_ts > 0
+                and (time.monotonic() - self._last_speech_ts) >= self.auto_stop_silence_sec
+            ):
+                should_stop = True
+        if should_stop:
+            self.stop_dictation(reason="auto_silence")
+
+    def run(self) -> None:
+        self.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        try:
+            if self.kbd.open():
+                logger.info("Virtual /dev/uinput paste keyboard ready")
+        except Exception as exc:
+            logger.warning("/dev/uinput init failed (%s); clipboard-only mode", exc)
+
+        self.hud.start()
+        self.previewer.start()
+
+        audio_thread: threading.Thread | None = None
+        if self.warm_mic:
+            audio_thread = threading.Thread(target=self._warm_audio_reader_loop, daemon=True)
+            audio_thread.start()
+
+        worker = threading.Thread(target=self._transcribe_worker, daemon=True)
+        worker.start()
+
+        hid_thread = threading.Thread(target=self._hid_watcher_loop, daemon=True)
+        hid_thread.start()
+
+        signal.signal(signal.SIGUSR1, self._handle_signal)
+        signal.signal(signal.SIGUSR2, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+        signal.signal(signal.SIGINT, self._handle_signal)
+
+        logger.info(
+            "Ready | trigger=%s (%s) + SIGUSR1 | warm_mic=%s | server=%s | pid=%s",
+            self.button,
+            self.mode,
+            self.warm_mic,
+            self.server_url,
+            self.pid_file,
+        )
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    cmd = self.cmd_queue.get(timeout=0.25)
+                except queue.Empty:
+                    self._check_auto_stop_silence()
+                    continue
+                if cmd == "toggle":
+                    self.toggle_dictation()
+                elif cmd == "start":
+                    self.start_dictation()
+                elif cmd == "stop":
+                    self.stop_dictation()
+                elif cmd == "preload":
+                    self._trigger_model_warmup(show_ready_toast=True)
+                elif cmd == "quit":
+                    self.stop_event.set()
+        finally:
+            self.stop_event.set()
+            self._mic_wake_event.set()
+            self.stop_dictation()
+
+            with self._clip_lock:
+                if self._restore_timer is not None:
+                    self._restore_timer.cancel()
+                    self._restore_timer = None
+
+            if audio_thread is not None:
+                audio_thread.join(timeout=3.0)
+            hid_thread.join(timeout=2.0)
+
+            # Unblock worker cleanly even if queue was full
+            while not self.segment_queue.empty():
+                try:
+                    self.segment_queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self.segment_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            worker.join(timeout=3.0)
+
+            self.previewer.close()
+            self.hud.close()
+            self.kbd.close()
+            self.http.close()
+            self.pid_file.unlink(missing_ok=True)
+            if self._owns_runtime_dir:
+                shutil.rmtree(self.runtime_dir, ignore_errors=True)
+
+
+def test_buttons(seconds: float) -> None:
+    dev = find_deck_hidraw()
+    if not dev:
+        print("No Steam Deck HID input2 device found (VID:PID 28DE:1205).", file=sys.stderr)
+        sys.exit(1)
+    print(f"Monitoring {dev} for {seconds:.0f}s — press R1/L1/L4/R4/L5/R5...")
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    prev = {k: False for k in DECK_BUTTON_MAP}
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if not r:
+                continue
+            pkt = os.read(fd, 64)
+            for name in DECK_BUTTON_MAP:
+                cur = decode_deck_button(pkt, name)
+                if cur is not None and cur != prev[name]:
+                    print(f"{name}: {'PRESSED' if cur else 'RELEASED'}", flush=True)
+                    prev[name] = cur
+    finally:
+        os.close(fd)
+
+
+def test_vad_wav(wav_path: Path, server_url: str, vad_model: Path) -> None:
+    samples, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    if sr != SAMPLE_RATE:
+        raise RuntimeError(f"Expected {SAMPLE_RATE} Hz WAV, got {sr} Hz")
+
+    vad_cfg = sherpa_onnx.VadModelConfig(
+        silero_vad=sherpa_onnx.SileroVadModelConfig(
+            model=str(vad_model),
+            threshold=VAD_THRESHOLD,
+            min_silence_duration=MIN_SILENCE_SEC,
+            min_speech_duration=MIN_SPEECH_SEC,
+            window_size=WINDOW_SIZE,
+            max_speech_duration=20.0,
+        ),
+        sample_rate=SAMPLE_RATE,
+        num_threads=1,
+        provider="cpu",
+    )
+    vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
+    padded = np.concatenate([samples, np.zeros(SAMPLE_RATE, dtype=np.float32)])
+    for i in range(0, len(padded), WINDOW_SIZE):
+        chunk = padded[i : i + WINDOW_SIZE]
+        if len(chunk) < WINDOW_SIZE:
+            chunk = np.pad(chunk, (0, WINDOW_SIZE - len(chunk)))
+        vad.accept_waveform(chunk)
+    vad.flush()
+
+    segments = []
+    while not vad.empty():
+        segments.append(np.array(vad.front.samples, dtype=np.float32))
+        vad.pop()
+    print(f"Silero VAD detected {len(segments)} speech segment(s) in {wav_path.name}")
+    for idx, seg in enumerate(segments, 1):
+        buf = io.BytesIO()
+        sf.write(buf, seg, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        r = httpx.post(
+            f"{server_url.rstrip('/')}/v1/audio/transcriptions",
+            files={"file": (f"seg{idx}.wav", buf.getvalue(), "audio/wav")},
+            timeout=60.0,
+        )
+        r.raise_for_status()
+        d = r.json()
+        print(f"  Segment {idx} ({d['audio_seconds']}s -> {d['latency_ms']}ms, RTF {d['rtf']}): {d['text']!r}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Deckvox Continuous Dictation Daemon")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--button", default=DEFAULT_BUTTON, type=str.upper, choices=VALID_BUTTONS)
+    parser.add_argument(
+        "--preload-button",
+        default=DEFAULT_PRELOAD_BUTTON,
+        type=str.upper,
+        choices=VALID_BUTTONS,
+        help="Optional dedicated button to hot-load the ASR model without starting dictation",
+    )
+    parser.add_argument("--mode", default=DEFAULT_MODE, choices=("toggle", "hold"))
+    parser.add_argument("--server-url", default=VOICE_SERVER_URL)
+    parser.add_argument("--vad-model", type=Path, default=VAD_MODEL_PATH)
+    parser.add_argument(
+        "--warm-mic",
+        action=argparse.BooleanOptionalAction,
+        default=WARM_MIC,
+        help="Keep low-latency PipeWire mic stream warm with 320 ms pre-roll for instant actuation",
+    )
+    parser.add_argument("--test-buttons", type=float, default=0.0, help="Monitor Steam Deck buttons for N seconds")
+    parser.add_argument("--test-vad", type=Path, default=None, help="Run offline Silero VAD + ASR test on a 16 kHz WAV")
+    args = parser.parse_args()
+
+    if args.test_buttons > 0:
+        test_buttons(args.test_buttons)
+        return
+    if args.test_vad is not None:
+        test_vad_wav(args.test_vad, args.server_url, args.vad_model)
+        return
+
+    daemon = ContinuousDictationDaemon(
+        button=args.button,
+        mode=args.mode,
+        server_url=args.server_url,
+        vad_model=args.vad_model,
+        warm_mic=args.warm_mic,
+        preload_button=args.preload_button,
+    )
+    daemon.run()
+
+
+if __name__ == "__main__":
+    main()

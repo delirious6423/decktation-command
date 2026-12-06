@@ -1,0 +1,15 @@
+.venv/
+models/
+__pycache__/
+*.pyc
+*.wav
+*.opus
+*.log
+*.pid
+.env
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
