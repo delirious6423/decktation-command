@@ -185,6 +185,7 @@ KEY_Z = 44
 KEY_X = 45
 KEY_C = 46
 KEY_V = 47
+KEY_SPACE = 57
 KEY_HOME = 102
 KEY_UP = 103
 KEY_PAGEUP = 104
@@ -207,6 +208,7 @@ KEY_NAME_MAP: dict[str, int] = {
     "x": KEY_X,
     "c": KEY_C,
     "v": KEY_V,
+    "space": KEY_SPACE,
     "home": KEY_HOME,
     "up": KEY_UP,
     "pageup": KEY_PAGEUP,

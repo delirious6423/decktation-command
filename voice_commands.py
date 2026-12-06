@@ -76,6 +76,18 @@ STANDALONE_COMMANDS: dict[str, VoiceAction] = {
     "送出訊息": VoiceAction("key", "↵ 送出", key="enter"),
     "傳送訊息": VoiceAction("key", "↵ 傳送", key="enter"),
     "確認送出": VoiceAction("key", "↵ 送出", key="enter"),
+    # Space
+    "space": VoiceAction("key", "␣ Space", key="space"),
+    "spacebar": VoiceAction("key", "␣ Space", key="space"),
+    "space bar": VoiceAction("key", "␣ Space", key="space"),
+    "press space": VoiceAction("key", "␣ Space", key="space"),
+    "hit space": VoiceAction("key", "␣ Space", key="space"),
+    "空格": VoiceAction("key", "␣ 空格", key="space"),
+    "按空格": VoiceAction("key", "␣ 空格", key="space"),
+    "空白键": VoiceAction("key", "␣ 空格", key="space"),
+    "按空白键": VoiceAction("key", "␣ 空格", key="space"),
+    "空白鍵": VoiceAction("key", "␣ 空白鍵", key="space"),
+    "按空白鍵": VoiceAction("key", "␣ 空白鍵", key="space"),
     # Backspace / Delete char
     "backspace": VoiceAction("key", "⌫ Backspace", key="backspace"),
     "press backspace": VoiceAction("key", "⌫ Backspace", key="backspace"),
@@ -553,6 +565,7 @@ def _parse_single_clause(norm: str, allow_chain_only: bool = False) -> VoiceActi
         (rf"(?:下一页|下一頁|往下滑|往下翻|往下滚|往下卷|往下捲|page down|scroll down)\s*{_num}\s*(?:times|pages?|次|页|頁)?", "⇟ Page Down", "pagedown", False, False),
         (rf"(?:undo|撤销|撤銷|复原|復原|还原|還原)\s*{_num}\s*(?:times|steps?|次|步)?", "↩ Undo", "z", True, False),
         (rf"(?:redo|重做)\s*{_num}\s*(?:times|steps?|次|步)?", "↪ Redo", "z", True, True),
+        (rf"(?:space(?:bar| bar)?|空格|空白键|空白鍵)\s*{_num}\s*(?:times|次|格)?", "␣ Space", "space", False, False),
     )
     for pat, label, key, ctrl, shift in counted_patterns:
         m = re.fullmatch(pat, norm)
