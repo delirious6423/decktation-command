@@ -45,6 +45,7 @@ only-include = [
     "dictation_daemon.py",
     "voice_commands.py",
     "voice_cli.py",
+    "wayland_hud.py",
     "hud_overlay.qml",
 ]
 

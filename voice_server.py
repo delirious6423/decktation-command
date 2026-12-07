@@ -21,6 +21,7 @@ import gc
 import io
 import logging
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -107,13 +108,44 @@ MODELS_DIR = Path(_cfg_str("VOICE_MODELS_DIR", "models_dir", str(BASE_DIR / "mod
 ASR_DIR = MODELS_DIR / _cfg_str("VOICE_ASR_MODEL", "asr_model", "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25")
 ENABLE_ASR = _cfg_bool("VOICE_ENABLE_ASR", "enable_asr", True)
 LAZY_LOAD = _cfg_bool("VOICE_LAZY_LOAD", "lazy_load", True)
-IDLE_UNLOAD_SECONDS = max(0.0, _cfg_float("VOICE_IDLE_UNLOAD_SECONDS", "idle_unload_seconds", 300.0))
+IDLE_UNLOAD_SECONDS = max(0.0, _cfg_float("VOICE_IDLE_UNLOAD_SECONDS", "idle_unload_seconds", 90.0))
+GAME_AUTO_UNLOAD = _cfg_bool("VOICE_GAME_AUTO_UNLOAD", "game_auto_unload", True)
+GAME_UNLOAD_GRACE_SECONDS = max(0.0, _cfg_float("VOICE_GAME_UNLOAD_GRACE_SECONDS", "game_unload_grace_seconds", 5.0))
 NUM_THREADS = max(1, _cfg_int("VOICE_NUM_THREADS", "num_threads", 4))
 MAX_UPLOAD_BYTES = int(_cfg_float("VOICE_MAX_UPLOAD_MB", "max_upload_mb", 25.0) * 1024 * 1024)
 FFMPEG_TIMEOUT_SEC = _cfg_float("VOICE_FFMPEG_TIMEOUT", "ffmpeg_timeout", 30.0)
 HOTWORDS = _cfg_str("VOICE_HOTWORDS", "hotwords", "")
 
 SUPPORTED_TRANSCRIPTION_FORMATS = {"json", "text"}
+
+_ASR_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>")
+
+
+def _clean_asr_text(raw: str) -> str:
+    """Strip leaked Qwen3-ASR special tags (e.g. '<asr_text>', '<|...|>')."""
+    text = raw.strip()
+    if "<asr_text>" in text:
+        text = text.rsplit("<asr_text>", 1)[-1]
+    text = _ASR_SPECIAL_TOKEN_RE.sub("", text)
+    return text.strip()
+
+
+_LIBC = None
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+    _LIBC.malloc_trim.argtypes = [ctypes.c_size_t]
+    _LIBC.malloc_trim.restype = ctypes.c_int
+except Exception:
+    _LIBC = None
+
+
+def _trim_malloc_only() -> None:
+    """Return freed C/ONNX heap pages to Linux without forcing full Python GC."""
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
 
 asr_engine: sherpa_onnx.OfflineRecognizer | None = None
 asr_loading: bool = False
@@ -143,13 +175,7 @@ def _load_asr() -> sherpa_onnx.OfflineRecognizer:
 def _release_memory_to_os() -> None:
     """Run Python GC and ask glibc to return freed ONNX heap pages to Linux."""
     gc.collect()
-    try:
-        libc = ctypes.CDLL("libc.so.6")
-        libc.malloc_trim.argtypes = [ctypes.c_size_t]
-        libc.malloc_trim.restype = ctypes.c_int
-        libc.malloc_trim(0)
-    except Exception:
-        pass
+    _trim_malloc_only()
 
 
 def _peak_rss_mb() -> float:
@@ -215,6 +241,31 @@ async def _unload_asr_locked(reason: str) -> bool:
     return True
 
 
+def _detect_running_game(proc_root: Path = Path("/proc")) -> str | None:
+    """Detect active Steam / Proton / Wine games via /proc (only called while ASR is loaded)."""
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            raw = (proc_root / name / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        if b"SteamLaunch" in raw and b"AppId=" in raw:
+            for part in raw.split(b"\x00"):
+                if part.startswith(b"AppId="):
+                    return f"steam:{part.decode(errors='ignore')}"
+            return "steam:game"
+        if b"wine64-preloader" in raw or b"wine-preloader" in raw:
+            return "proton/wine"
+    return None
+
+
 async def _idle_reaper_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         poll = min(10.0, max(1.0, IDLE_UNLOAD_SECONDS / 4.0)) if IDLE_UNLOAD_SECONDS > 0 else 10.0
@@ -224,11 +275,18 @@ async def _idle_reaper_loop(stop_event: asyncio.Event) -> None:
         except (TimeoutError, asyncio.TimeoutError):
             pass
 
-        if IDLE_UNLOAD_SECONDS <= 0 or asr_engine is None:
+        if asr_engine is None:
             continue
-        if (time.monotonic() - asr_last_used) >= IDLE_UNLOAD_SECONDS:
+        idle_for = time.monotonic() - asr_last_used
+        if IDLE_UNLOAD_SECONDS > 0 and idle_for >= IDLE_UNLOAD_SECONDS:
             async with asr_lock:
                 await _unload_asr_locked("idle")
+        elif GAME_AUTO_UNLOAD and idle_for >= GAME_UNLOAD_GRACE_SECONDS:
+            game = await asyncio.to_thread(_detect_running_game)
+            if game:
+                async with asr_lock:
+                    if asr_engine is not None and (time.monotonic() - asr_last_used) >= GAME_UNLOAD_GRACE_SECONDS:
+                        await _unload_asr_locked(f"game:{game}")
 
 
 def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str) -> tuple[np.ndarray, int]:
@@ -358,6 +416,7 @@ async def health():
         "asr_model": ASR_DIR.name if ENABLE_ASR else None,
         "lazy_load": LAZY_LOAD,
         "idle_unload_seconds": IDLE_UNLOAD_SECONDS,
+        "game_auto_unload": GAME_AUTO_UNLOAD,
         "idle_seconds": idle_sec,
         "last_load_seconds": asr_last_load_sec,
         "num_threads": NUM_THREADS,
@@ -417,7 +476,10 @@ async def _transcribe_samples(samples: np.ndarray, sr: int, model_name: str, res
             stream = engine.create_stream()
             stream.accept_waveform(sr, samples)
             engine.decode_stream(stream)
-            return stream.result.text.strip()
+            text = _clean_asr_text(stream.result.text)
+            del stream
+            _trim_malloc_only()
+            return text
 
         t0 = time.perf_counter()
         try:

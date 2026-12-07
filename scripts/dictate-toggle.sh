@@ -5,7 +5,7 @@ set -euo pipefail
 PID_FILE="${XDG_RUNTIME_DIR:-}/deckvox/dictation.pid"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet deckvox-daemon.service; then
-  systemctl --user kill -s SIGUSR1 deckvox-daemon.service
+  systemctl --user kill --kill-who=main -s SIGUSR1 deckvox-daemon.service
   exit 0
 fi
 

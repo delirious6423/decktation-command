@@ -148,11 +148,22 @@ class TestDictationDaemonHelpers(unittest.TestCase):
         base = bytearray(64)
         base[2] = 0x09
         base[3] = 0x40
+        # Explicit Steam Deck HID bit contract for D-pad + L5 (all share byte 9)
+        self.assertEqual(dictation_daemon.DECK_BUTTON_MAP["DPAD_UP"], (9, 1 << 0))
+        self.assertEqual(dictation_daemon.DECK_BUTTON_MAP["DPAD_RIGHT"], (9, 1 << 1))
+        self.assertEqual(dictation_daemon.DECK_BUTTON_MAP["DPAD_LEFT"], (9, 1 << 2))
+        self.assertEqual(dictation_daemon.DECK_BUTTON_MAP["DPAD_DOWN"], (9, 1 << 3))
+        self.assertEqual(dictation_daemon.DECK_BUTTON_MAP["L5"], (9, 1 << 7))
+
         for name, (byte_idx, mask) in dictation_daemon.DECK_BUTTON_MAP.items():
             pkt = bytearray(base)
             self.assertFalse(dictation_daemon.decode_deck_button(bytes(pkt), name))
             pkt[byte_idx] |= mask
             self.assertTrue(dictation_daemon.decode_deck_button(bytes(pkt), name))
+            # Verify isolation: no other button falsely triggers
+            for other in dictation_daemon.DECK_BUTTON_MAP:
+                if other != name:
+                    self.assertFalse(dictation_daemon.decode_deck_button(bytes(pkt), other))
 
         # Non-deck packet ignored
         wrong = bytearray(64)
@@ -279,10 +290,10 @@ class TestDictationDaemonHelpers(unittest.TestCase):
                 time.sleep(0.45)
                 raise httpx.ConnectError("connection refused")
 
-            with patch("dictation_daemon.httpx.post", side_effect=slow_fail):
-                daemon._trigger_model_warmup(show_ready_toast=False)
-                # Wait past 0.35s timer so loading state appears, then past failure
-                time.sleep(0.65)
+            daemon._warmup_http = SimpleNamespace(post=slow_fail)
+            daemon._trigger_model_warmup(show_ready_toast=False)
+            # Wait past 0.35s timer so loading state appears, then past failure
+            time.sleep(0.65)
 
             state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["state"], "error")
@@ -353,6 +364,161 @@ class TestDictationDaemonHelpers(unittest.TestCase):
             hud._watch_stderr_and_exit(fake_proc)
             self.assertTrue(hud.enabled)
             hud.close()
+
+    def test_hud_sigusr1_does_not_disable_and_stale_auto_clear_is_ignored(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        class SigUsr1Proc:
+            pid = 515151
+            stderr = None
+
+            def wait(self, timeout=None) -> int:
+                return -signal.SIGUSR1
+
+        class CrashProc:
+            pid = 616161
+            stderr = None
+
+            def wait(self, timeout=None) -> int:
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            sig_proc = SigUsr1Proc()
+            hud.proc = sig_proc
+            hud._watch_stderr_and_exit(sig_proc)
+            self.assertTrue(hud.enabled)
+            self.assertIsNone(hud.proc)
+
+            # Stale auto-clear generation must not clobber newer visible HUD
+            hud.update(visible=True, state="listening", text="", hint="DPAD_UP to stop")
+            stale_gen = hud._hide_gen - 1
+            hud._on_auto_clear(stale_gen)
+            data = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertTrue(data["visible"])
+
+            # Non-signal crash still disables HUD
+            crash_proc = CrashProc()
+            hud.proc = crash_proc
+            hud._watch_stderr_and_exit(crash_proc)
+            self.assertFalse(hud.enabled)
+            hud.close()
+
+    def test_voice_cli_toggle_targets_main_pid_only(self) -> None:
+        import argparse
+
+        import voice_cli
+
+        with patch("voice_cli.shutil.which", return_value="/usr/bin/systemctl"), patch(
+            "voice_cli.subprocess.run"
+        ) as mock_run:
+            mock_run.return_value = SimpleNamespace(returncode=0)
+            voice_cli.cmd_toggle(argparse.Namespace())
+            self.assertEqual(mock_run.call_count, 2)
+            kill_cmd = mock_run.call_args_list[1][0][0]
+            self.assertIn("--kill-who=main", kill_cmd)
+            self.assertIn("SIGUSR1", kill_cmd)
+
+    def test_clean_asr_text_strips_special_tokens(self) -> None:
+        self.assertEqual(voice_server._clean_asr_text("<asr_text>D one."), "D one.")
+        self.assertEqual(voice_server._clean_asr_text("language English<asr_text>Hello world"), "Hello world")
+        self.assertEqual(voice_server._clean_asr_text("<|endoftext|>你好<|im_end|>"), "你好")
+        self.assertEqual(voice_server._clean_asr_text("  Normal sentence.  "), "Normal sentence.")
+
+    def test_detect_running_game_from_proc(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Non-game process
+            (root / "100").mkdir()
+            (root / "100" / "cmdline").write_bytes(b"/usr/bin/python3\x00dictation_daemon.py\x00")
+            self.assertIsNone(voice_server._detect_running_game(root))
+
+            # Steam game process
+            (root / "200").mkdir()
+            (root / "200" / "cmdline").write_bytes(b"/home/deck/.local/share/Steam/ubuntu12_32/reaper\x00SteamLaunch\x00AppId=1091500\x00--\x00game\x00")
+            self.assertEqual(voice_server._detect_running_game(root), "steam:AppId=1091500")
+
+            # Proton/Wine process
+            (root / "200" / "cmdline").write_bytes(b"/usr/bin/wine64-preloader\x00game.exe\x00")
+            self.assertEqual(voice_server._detect_running_game(root), "proton/wine")
+
+    def test_hud_native_wayland_fallback_to_qml6(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        class CrashProc:
+            pid = 717171
+            stdin = None
+            stderr = None
+
+            def wait(self, timeout=None) -> int:
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            hud._backend = "wayland"
+            hud._qml_bin = "/usr/bin/qml6"
+            hud._can_spawn = True
+            crash_proc = CrashProc()
+            hud.proc = crash_proc
+            hud._watch_stderr_and_exit(crash_proc)
+            self.assertTrue(hud.enabled)
+            self.assertEqual(hud._backend, "qml6")
+            hud.close()
+
+    def test_wayland_hud_wire_roundtrip_eof_and_id_recycling(self) -> None:
+        import struct
+
+        import wayland_hud
+
+        # String padding to 4-byte boundary
+        packed = wayland_hud._pack_wl_str("abc")
+        self.assertEqual(len(packed), 8)  # 4-byte len + "abc\0"
+        packed2 = wayland_hud._pack_wl_str("ab")
+        self.assertEqual(len(packed2), 8)  # 4-byte len + "ab\0" + 1 pad
+
+        # _roundtrip terminates cleanly on compositor EOF instead of spinning
+        hud = object.__new__(wayland_hud.WaylandHud)
+        hud._next_id = 2
+        hud._free_ids = []
+        hud._rx_buf = b""
+        hud.closed = False
+        hud.sock = SimpleNamespace(sendall=lambda _b: None, recv=lambda _n: b"")
+        hud._roundtrip()
+        self.assertTrue(hud.closed)
+
+        # wl_display.delete_id (oid=1, op=1) recycles object IDs
+        hud._dispatch(1, 1, struct.pack("<I", 42))
+        self.assertEqual(hud.alloc_id(), 42)
+
+    def test_voice_copy_cancels_clipboard_restore_timer(self) -> None:
+        import threading
+
+        class DummyTimer:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon._clip_lock = threading.Lock()
+        daemon._saved_clip = "old clip"
+        timer = DummyTimer()
+        daemon._restore_timer = timer
+        daemon._last_pasted_len = 5
+        daemon.kbd = SimpleNamespace(available=True, send_key=lambda *_a, **_kw: None)
+
+        action = voice_commands.VoiceAction(kind="key", key="c", ctrl=True, label="Copy")
+        daemon._run_single_voice_action(action)
+        self.assertTrue(timer.cancelled)
+        self.assertIsNone(daemon._restore_timer)
+        self.assertIsNone(daemon._saved_clip)
 
 
 class TestVoiceCommands(unittest.TestCase):

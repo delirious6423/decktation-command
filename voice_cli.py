@@ -59,7 +59,7 @@ def cmd_toggle(_args: argparse.Namespace) -> None:
         )
         if check.returncode == 0:
             subprocess.run(
-                [systemctl, "--user", "kill", "-s", "SIGUSR1", "deckvox-daemon.service"],
+                [systemctl, "--user", "kill", "--kill-who=main", "-s", "SIGUSR1", "deckvox-daemon.service"],
                 check=True,
             )
             print("Toggled deckvox-daemon.service")

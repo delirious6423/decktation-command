@@ -4,21 +4,21 @@
 
 ## Highlights
 - **Zero `/usr` footprint (SteamOS A/B update-safe):** Installs entirely under `$HOME` (`uv`/venv + `~/.config/systemd/user/`).
-- **Zero-Idle-Footprint Architecture (~180 MB idle RAM, 0% GPU, 0% idle mic):**
-  - **Lazy load + idle auto-unload:** `Qwen3-ASR-0.6B` INT8 stays unloaded while idle (default auto-unload after 5 minutes of inactivity, calling glibc `malloc_trim(0)` to return ~1.1 GB back to Linux).
+- **Zero-Idle-Footprint Architecture (~91–120 MB idle RAM, 0% GPU, 0% idle mic, 0 SSD writes):**
+  - **Lazy load + idle & game-aware auto-unload:** `Qwen3-ASR-0.6B` INT8 stays unloaded while idle (default auto-unload after 90 seconds of inactivity, or within 5 seconds when a Steam/Proton/Wine game launches, calling glibc `malloc_trim(0)` to return ~1.1 GB back to Linux).
   - **Instant hot-load on button press:** Pressing your dictation trigger button (default `L4`, or an optional dedicated `preload_button`) immediately hot-loads the ASR model in the background while you speak, so loading overlaps with your first sentence.
   - **Bluetooth-friendly idle mic auto-close:** Keeps the PipeWire mic warm with a 320 ms pre-roll across back-to-back sentences, then automatically closes `pw-record` after 45s idle so Bluetooth headsets drop back to high-quality A2DP stereo automatically.
-  - **Lazy Wayland HUD with live VAD feedback:** The native Qt6/KDE `LayerShell` status pill (`hud_overlay.qml`) pulses live when your voice is heard (`VOICE`), switches to `ASR` while transcribing and `ERR` on failures, and closes cleanly after 60s idle (0 MB RAM / 0% CPU).
+  - **Lazy Wayland HUD with live VAD feedback:** The zero-polling native Wayland `LayerShell` status pill (`wayland_hud.py`, ~29 MB RSS, 0% GPU, with automatic `qml6` fallback) pulses live when your voice is heard (`VOICE`), switches to `ASR` while transcribing and `ERR` on failures, and closes cleanly after 60s idle (0 MB RAM / 0% CPU).
   - **Auto-pause on prolonged silence:** In `toggle` mode, automatically pauses dictation after 60s of silence so an accidentally left-on mic never wastes RAM or pastes background chatter.
 - **Local Bilingual ASR (`Qwen3-ASR-0.6B` INT8 via `sherpa-onnx`):** Runs on CPU/AVX2 (~0.40 RTF on Steam Deck), supporting English, Mandarin Chinese, custom `hotwords`, and mixed code-switching while keeping the GPU 100% free for games or local LLMs.
 - **Continuous Silero VAD + Auto-Paste:** Chunks speech on natural pauses (`~0.52s`) and pastes clean UTF-8 text into any focused Wayland/X11 window via `wl-clipboard`, KDE Klipper D-Bus, or `xclip`/`xsel` + pure-Python `/dev/uinput` `Ctrl+V`.
-- **Direct Steam Deck Hardware Trigger:** Reads Valve HID VID:PID `28DE:1205` (`input2`) directly for `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, or runs in `--button none` + `SIGUSR1` / KDE Global Shortcut mode on any Linux desktop.
+- **Direct Steam Deck Hardware Trigger:** Reads Valve HID VID:PID `28DE:1205` (`input2`) directly for `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, `DPAD_UP`, `DPAD_RIGHT`, `DPAD_LEFT`, `DPAD_DOWN`, or runs in `--button none` + `SIGUSR1` / KDE Global Shortcut mode on any Linux desktop.
 
 ## Measured Steam Deck OLED Footprint
-| Mode | ASR Server RAM | Daemon + VAD RAM | HUD (`qml6`) | Mic (`pw-record`) | GPU Usage |
+| Mode | ASR Server RAM | Daemon + VAD RAM | HUD Overlay | Mic (`pw-record`) | GPU Usage |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Idle (default)** | ~80–102 MB | ~97 MB | 0 MB (auto-closed) | 0 MB (auto-closed) | **0%** |
-| **Active dictation** | ~1,245 MB | ~97 MB | ~166 MB | ~9 MB | **0%** |
+| **Idle (default)** | ~39–65 MB | ~52–80 MB | 0 MB (auto-closed) | 0 MB (auto-closed) | **0%** |
+| **Active dictation** | ~1,245 MB | ~52–97 MB | ~29 MB (`wayland_hud.py`) | ~9 MB | **0%** |
 
 ## Requirements
 - Python `>=3.10` (3.12 recommended; [`uv`](https://docs.astral.sh/uv/) makes setup automatic)
@@ -55,17 +55,19 @@ Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_C
 
 ```toml
 [server]
-lazy_load = true              # true = don't load Qwen3-ASR until first trigger (~80 MB idle RAM)
-idle_unload_seconds = 300     # auto-unload ASR after N idle seconds (0 = keep resident forever)
+lazy_load = true              # true = don't load Qwen3-ASR until first trigger (~65 MB idle RAM)
+idle_unload_seconds = 90      # auto-unload ASR after N idle seconds (0 = keep resident forever)
+game_auto_unload = true       # auto-unload ASR shortly after a Steam/Proton/Wine game launches
+game_unload_grace_seconds = 5 # idle grace seconds before game auto-unload triggers
 num_threads = 4               # CPU threads for ONNX Runtime
 hotwords = ""                 # optional comma-separated biasing words (e.g. "Steam Deck,Vulkan,GitHub")
 
 [dictation]
-button = "L4"                 # L4, L5, R4, R5, L1, R1, or "NONE" (hotkey-only); auto hot-loads ASR
+button = "L4"                 # L4, L5, R4, R5, L1, R1, DPAD_UP/DOWN/LEFT/RIGHT, or "NONE" (hotkey-only); auto hot-loads ASR
 preload_button = "NONE"       # optional dedicated button to hot-load ASR without starting mic
 mode = "toggle"               # "toggle" (continuous dictation) or "hold" (push-to-talk)
 live_preview = false          # opt-in Stage-1 streaming preview (uses ~400 MB extra RAM)
-hud = true                    # native Qt6/KDE Wayland LayerShell status pill
+hud = true                    # zero-polling Wayland LayerShell status pill (with qml6 fallback)
 hud_idle_close_seconds = 60   # close HUD overlay after N idle seconds (0 = keep resident)
 warm_mic = true               # keep PipeWire mic warm between back-to-back phrases
 idle_mic_close_seconds = 45   # close idle PipeWire mic after N seconds (0 = always warm; 45s restores BT A2DP)
@@ -84,14 +86,16 @@ chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", 
 | `VOICE_HOST` / `VOICE_PORT` | `127.0.0.1` / `8765` | Local bind address and port (localhost only by default) |
 | `VOICE_NUM_THREADS` | `4` | ONNX Runtime CPU threads (4 matches Steam Deck's physical cores) |
 | `VOICE_LAZY_LOAD` | `1` | `1` keeps ASR unloaded on startup until first dictation trigger or API call |
-| `VOICE_IDLE_UNLOAD_SECONDS` | `300` | Unload ASR model and call `malloc_trim(0)` after N idle seconds (`0` disables) |
+| `VOICE_IDLE_UNLOAD_SECONDS` | `90` | Unload ASR model and call `malloc_trim(0)` after N idle seconds (`0` disables) |
+| `VOICE_GAME_AUTO_UNLOAD` | `1` | `1` automatically unloads ASR when a Steam/Proton/Wine game is detected running |
+| `VOICE_GAME_UNLOAD_GRACE_SECONDS` | `5` | Idle grace seconds before game auto-unload triggers |
 | `VOICE_HOTWORDS` | `""` | Optional comma-separated hotwords to boost recognition of technical terms |
 | `VOICE_MAX_UPLOAD_MB` | `25` | Maximum audio upload size per request |
-| `DICTATION_BUTTON` | `L4` | `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, or `NONE` |
+| `DICTATION_BUTTON` | `L4` | `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, `DPAD_UP`, `DPAD_RIGHT`, `DPAD_LEFT`, `DPAD_DOWN`, or `NONE` |
 | `DICTATION_PRELOAD_BUTTON` | `NONE` | Optional dedicated button to hot-load ASR without starting recording |
 | `DICTATION_MODE` | `toggle` | `toggle` (press to start/stop) or `hold` (push-to-talk) |
 | `DICTATION_LIVE_PREVIEW` | `0` | `0` disables Stage-1 streaming preview to save ~400 MB RAM; `1` enables it |
-| `DICTATION_HUD_IDLE_CLOSE` | `60` | Seconds after hiding before closing `qml6` HUD to reclaim ~166 MB RAM (`0` keeps open) |
+| `DICTATION_HUD_IDLE_CLOSE` | `60` | Seconds after hiding before closing the HUD overlay to reclaim RAM (`0` keeps open) |
 | `DICTATION_WARM_MIC` | `1` | `1` keeps low-latency 320 ms pre-roll warm; `0` opens mic strictly on demand |
 | `DICTATION_IDLE_MIC_CLOSE` | `45` | Seconds of idle before closing warm `pw-record` stream (`0` keeps always open) |
 | `DICTATION_AUTO_STOP_SILENCE` | `60` | Seconds of silence before auto-pausing `toggle` mode (`0` disables) |
@@ -107,7 +111,7 @@ chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", 
 - **Spoken Punctuation (inline or standalone):** `new line` / `换行`/`換行`, `new paragraph` / `新段落`, `comma` / `逗号`/`逗號`, `period` / `句号`/`句號`, `question mark` / `问号`/`問號`, `exclamation mark` / `感叹号`/`驚嘆號`, `colon` / `冒号`/`冒號`, `semicolon` / `分号`/`分號`, `ellipsis` / `省略号`/`刪節號`, `open/close quote` / `左/右引号`/`左/右引號`, `open/close parenthesis` / `左/右括号`/`左/右括號`, `左/右书名号`/`左/右書名號`.
 
 ## HTTP API (`http://127.0.0.1:8765`)
-- `GET /health` — Model load state (`asr_loaded`, `asr_loading`), idle timer, thread count, current & peak RSS MB
+- `GET /health` — Model load state (`asr_loaded`, `asr_loading`), idle & game auto-unload settings, thread count, current & peak RSS MB
 - `POST /v1/models/load` — Hot-load `Qwen3-ASR-0.6B` into RAM (idempotent; refreshes idle timer)
 - `POST /v1/models/unload` — Unload ASR model and reclaim OS RAM immediately
 - `POST /v1/audio/transcriptions` — OpenAI Whisper-compatible multipart upload (`json` or `text`; auto-loads if unloaded)
@@ -146,8 +150,8 @@ Deckvox builds alongside several existing voice-input projects in the Steam Deck
 
 Deckvox focuses on a distinct scope:
 - **SteamOS A/B-update-safe `$HOME`-only install:** Uses `uv` / virtualenv and user `systemd` units with zero `pacman` packages, zero `/usr` edits, and no `ydotool` daemon.
-- **Zero-idle-footprint lazy loading:** Unloads `Qwen3-ASR-0.6B` on idle with glibc `malloc_trim(0)` (~180 MB total idle RAM across server + daemon, 0% GPU), auto-closes the Qt6 HUD, and closes the PipeWire mic after idle so Bluetooth headsets return to A2DP stereo.
-- **Direct Valve HID (`28DE:1205`) back-button trigger:** Reads Steam Deck paddles/bumpers directly without Decky Loader or Steam Input remapping.
+- **Zero-idle-footprint lazy loading:** Unloads `Qwen3-ASR-0.6B` on idle with glibc `malloc_trim(0)` (~91–120 MB total idle RAM across server + daemon, 0% GPU), auto-closes the Wayland HUD, and closes the PipeWire mic after idle so Bluetooth headsets return to A2DP stereo.
+- **Direct Valve HID (`28DE:1205`) hardware trigger:** Reads Steam Deck paddles, bumpers, or D-pad directly without Decky Loader or Steam Input remapping.
 - **Local OpenAI-compatible HTTP API (`127.0.0.1:8765`):** Exposes `/v1/audio/transcriptions` and `/v1/audio/transcriptions/pcm16` for reuse by scripts or local tools.
 - **All-or-nothing composable bilingual (EN/ZH) voice command chains:** Chains up to 8 editing/navigation actions in one utterance while falling back to literal text if any clause is normal prose.
 

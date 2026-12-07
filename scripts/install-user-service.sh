@@ -12,7 +12,7 @@ mkdir -p "${SERVICE_DIR}" "${APP_DIR}"
 
 # Optional server overrides (unset by default so ~/.config/deckvox/config.toml [server] works directly)
 OPTIONAL_SERVER_ENV=""
-for var in VOICE_NUM_THREADS VOICE_LAZY_LOAD VOICE_IDLE_UNLOAD_SECONDS VOICE_ASR_MODEL VOICE_HOTWORDS; do
+for var in VOICE_NUM_THREADS VOICE_LAZY_LOAD VOICE_IDLE_UNLOAD_SECONDS VOICE_GAME_AUTO_UNLOAD VOICE_GAME_UNLOAD_GRACE_SECONDS VOICE_ASR_MODEL VOICE_HOTWORDS; do
   if [[ -n "${!var:-}" ]]; then
     OPTIONAL_SERVER_ENV+="Environment=${var}=${!var}"$'\n'
   fi
@@ -28,7 +28,8 @@ Type=simple
 WorkingDirectory=${PROJECT_DIR}
 Environment=VOICE_HOST=${VOICE_HOST}
 Environment=VOICE_PORT=${VOICE_PORT}
-${OPTIONAL_SERVER_ENV}ExecStart="${PROJECT_DIR}/.venv/bin/uvicorn" voice_server:app --host \${VOICE_HOST} --port \${VOICE_PORT}
+Environment=MALLOC_ARENA_MAX=2
+${OPTIONAL_SERVER_ENV}ExecStart="${PROJECT_DIR}/.venv/bin/uvicorn" voice_server:app --host \${VOICE_HOST} --port \${VOICE_PORT} --no-access-log
 Restart=on-failure
 RestartSec=3
 
@@ -55,6 +56,7 @@ Wants=deckvox-server.service
 Type=simple
 WorkingDirectory=${PROJECT_DIR}
 Environment=VOICE_SERVER_URL=http://${VOICE_HOST}:${VOICE_PORT}
+Environment=MALLOC_ARENA_MAX=2
 ${OPTIONAL_ENV}ExecStart="${PROJECT_DIR}/.venv/bin/python" "${PROJECT_DIR}/dictation_daemon.py"
 Restart=on-failure
 RestartSec=3

@@ -3,7 +3,7 @@
 
 Features:
 - Hardware button trigger via Steam Deck raw HID (VID 28DE / PID 1205, input2 interface),
-  supporting R1, L1, L4, R4, L5, R5, or 'none' (signal/hotkey-only mode for non-Deck Linux).
+  supporting R1, L1, L4, R4, L5, R5, DPAD_UP, DPAD_RIGHT, DPAD_LEFT, DPAD_DOWN, or 'none' (signal/hotkey-only mode for non-Deck Linux).
 - Signal-safe toggle/stop via SIGUSR1 / SIGUSR2 (enqueued to the main loop; zero deadlock risk).
 - Real-time Silero VAD (sherpa-onnx) chunks continuous speech on natural pauses and streams
   raw 16 kHz s16le PCM to the local voice server without dropping speech while transcribing.
@@ -65,6 +65,9 @@ logging.basicConfig(
     level=os.environ.get("DICTATION_LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# Silence per-request httpx/httpcore INFO spam to minimize persistent journald SSD writes
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("deckvox.dictation")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -132,6 +135,7 @@ PREVIEW_MODEL_DIR = Path(
     )
 )
 HUD_QML_PATH = BASE_DIR / "hud_overlay.qml"
+HUD_NATIVE_PATH = BASE_DIR / "wayland_hud.py"
 ENABLE_HUD = _cfg_bool("DICTATION_HUD", "hud", True)
 HUD_IDLE_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_HUD_IDLE_CLOSE", "hud_idle_close_seconds", 60.0))
 ENABLE_LIVE_PREVIEW = _cfg_bool("DICTATION_LIVE_PREVIEW", "live_preview", False)
@@ -159,12 +163,16 @@ WINDOW_SIZE = 512  # 32 ms @ 16 kHz
 # Linux kernel drivers/hid/hid-steam.c (ID_CONTROLLER_DECK_STATE: pkt[2]==0x09, pkt[3]==0x40)
 STEAM_DECK_HID_ID = "0003:000028DE:00001205"
 DECK_BUTTON_MAP: dict[str, tuple[int, int]] = {
-    "R1": (8, 1 << 2),   # BTN_TR:     byte 8, bit 2 (Right Bumper)
-    "L1": (8, 1 << 3),   # BTN_TL:     byte 8, bit 3 (Left Bumper)
-    "L4": (13, 1 << 1),  # BTN_GRIPL:  byte 13, bit 1 (Upper-Left Back Paddle)
-    "R4": (13, 1 << 2),  # BTN_GRIPR:  byte 13, bit 2 (Upper-Right Back Paddle)
-    "L5": (9, 1 << 7),   # BTN_GRIPL2: byte 9, bit 7 (Lower-Left Back Paddle)
-    "R5": (10, 1 << 0),  # BTN_GRIPR2: byte 10, bit 0 (Lower-Right Back Paddle)
+    "R1": (8, 1 << 2),         # BTN_TR:         byte 8, bit 2 (Right Bumper)
+    "L1": (8, 1 << 3),         # BTN_TL:         byte 8, bit 3 (Left Bumper)
+    "L4": (13, 1 << 1),        # BTN_GRIPL:      byte 13, bit 1 (Upper-Left Back Paddle)
+    "R4": (13, 1 << 2),        # BTN_GRIPR:      byte 13, bit 2 (Upper-Right Back Paddle)
+    "L5": (9, 1 << 7),         # BTN_GRIPL2:     byte 9, bit 7 (Lower-Left Back Paddle)
+    "R5": (10, 1 << 0),        # BTN_GRIPR2:     byte 10, bit 0 (Lower-Right Back Paddle)
+    "DPAD_UP": (9, 1 << 0),    # BTN_DPAD_UP:    byte 9, bit 0 (D-Pad Up)
+    "DPAD_RIGHT": (9, 1 << 1), # BTN_DPAD_RIGHT: byte 9, bit 1 (D-Pad Right)
+    "DPAD_LEFT": (9, 1 << 2),  # BTN_DPAD_LEFT:  byte 9, bit 2 (D-Pad Left)
+    "DPAD_DOWN": (9, 1 << 3),  # BTN_DPAD_DOWN:  byte 9, bit 3 (D-Pad Down)
 }
 VALID_BUTTONS = (*DECK_BUTTON_MAP.keys(), "NONE")
 
@@ -646,10 +654,12 @@ def format_preview_text(raw: str, converter=None, max_chars: int = 90) -> str:
 
 
 class HudOverlay:
-    """Native Qt6/KDE LayerShell floating HUD pill (never steals keyboard focus).
+    """Floating Wayland LayerShell HUD pill (never steals keyboard focus).
 
-    When idle_close_sec > 0 (default 60s), qml6 is spawned lazily on first show and
-    terminated after remaining hidden for idle_close_sec so idle RAM drops to 0 MB.
+    Uses the native zero-polling Wayland HUD (wayland_hud.py, ~29 MB RSS, 0% GPU)
+    on Wayland with automatic fallback to Qt6/KDE LayerShell (qml6 + hud_overlay.qml).
+    When idle_close_sec > 0 (default 60s), the HUD process is spawned lazily on first
+    show and terminated after remaining hidden for idle_close_sec so idle RAM drops to 0 MB.
     """
 
     def __init__(
@@ -663,13 +673,34 @@ class HudOverlay:
         self.idle_close_sec = max(0.0, idle_close_sec)
         self.proc: subprocess.Popen | None = None
         self._qml_bin: str | None = None
+        self._backend: str = "none"  # "wayland" | "qml6" | "none"
         self._can_spawn = False
         self._lock = threading.Lock()
         self._hide_timer: threading.Timer | None = None
+        self._hide_gen: int = 0
         self._idle_close_timer: threading.Timer | None = None
+        self._idle_gen: int = 0
         self._expected_exits: set[int] = set()
+        self._signal_respawns: int = 0
         self._last_payload: tuple[bool, str, str, str] | None = None
         self._closing = False
+
+    def _write_state_json_locked(self, payload: tuple[bool, str, str, str]) -> str:
+        visible, state, text, hint = payload
+        raw = json.dumps({"visible": visible, "state": state, "text": text, "hint": hint}, ensure_ascii=False)
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(raw, encoding="utf-8")
+        os.replace(tmp, self.state_path)
+        return raw
+
+    def _push_stdin_locked(self, raw_json: str) -> None:
+        if self._backend != "wayland" or self.proc is None or self.proc.stdin is None:
+            return
+        try:
+            self.proc.stdin.write((raw_json + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except OSError:
+            pass
 
     def _watch_stderr_and_exit(self, proc: subprocess.Popen) -> None:
         try:
@@ -684,36 +715,77 @@ class HudOverlay:
                 self._expected_exits.discard(proc.pid)
                 if self.proc is proc:
                     self.proc = None
-            if not self._closing and not expected:
-                logger.warning("Floating HUD exited unexpectedly (rc=%s); falling back to notifications", rc)
-                self.enabled = False
+                if not self._closing and not expected:
+                    if rc in (-signal.SIGUSR1, -signal.SIGUSR2) and self._signal_respawns < 5:
+                        self._signal_respawns += 1
+                        logger.warning("Floating HUD interrupted by signal (rc=%s); respawning if visible", rc)
+                        if self._last_payload is not None and self._last_payload[0] and self._can_spawn:
+                            self._spawn_proc_locked()
+                    elif self._backend == "wayland" and self._qml_bin and HUD_QML_PATH.is_file():
+                        logger.warning("Native Wayland HUD exited (rc=%s); falling back to qml6 HUD", rc)
+                        self._backend = "qml6"
+                        if self._last_payload is not None and self._last_payload[0] and self._can_spawn:
+                            self._spawn_proc_locked()
+                    else:
+                        logger.warning("Floating HUD exited unexpectedly (rc=%s); falling back to notifications", rc)
+                        self.enabled = False
         except Exception:
             pass
 
     def _spawn_proc_locked(self) -> None:
-        """Spawn qml6 process; caller must hold self._lock."""
-        if not self._can_spawn or self._closing or self.proc is not None or not self._qml_bin:
+        """Spawn HUD overlay process; caller must hold self._lock."""
+        if not self._can_spawn or self._closing or self.proc is not None:
             return
         env = os.environ.copy()
-        env["QML_XHR_ALLOW_FILE_READ"] = "1"
-        if env.get("WAYLAND_DISPLAY"):
-            env.setdefault("QT_QPA_PLATFORM", "wayland")
         try:
+            if self._backend == "wayland":
+                proc = subprocess.Popen(
+                    [sys.executable, str(HUD_NATIVE_PATH)],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                self.proc = proc
+                threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
+                if self._last_payload is not None:
+                    v, s, t, h = self._last_payload
+                    self._push_stdin_locked(
+                        json.dumps({"visible": v, "state": s, "text": t, "hint": h}, ensure_ascii=False)
+                    )
+                logger.info("Native Wayland LayerShell HUD started (pid=%d, zero-polling)", proc.pid)
+                return
+
+            if not self._qml_bin:
+                return
+            env["QML_XHR_ALLOW_FILE_READ"] = "1"
+            env.setdefault("QML_DISABLE_DISK_CACHE", "1")
+            env.setdefault("QT_QUICK_BACKEND", "software")
+            if env.get("WAYLAND_DISPLAY"):
+                env.setdefault("QT_QPA_PLATFORM", "wayland")
             proc = subprocess.Popen(
                 [self._qml_bin, "--transparent", "--quiet", str(HUD_QML_PATH), "--", str(self.state_path)],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                start_new_session=True,
             )
             self.proc = proc
             threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
-            logger.info("Floating Wayland LayerShell HUD started (pid=%d)", proc.pid)
+            logger.info("Floating Wayland LayerShell HUD started (pid=%d, qml6)", proc.pid)
         except OSError as exc:
             logger.warning("Failed to start HUD overlay: %s", exc)
             self.enabled = False
             self._can_spawn = False
 
     def _terminate_proc(self, proc: subprocess.Popen) -> None:
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
         try:
             proc.terminate()
             proc.wait(timeout=2.0)
@@ -723,9 +795,11 @@ class HudOverlay:
             except Exception:
                 pass
 
-    def _on_idle_close(self) -> None:
+    def _on_idle_close(self, gen: int | None = None) -> None:
         proc: subprocess.Popen | None = None
         with self._lock:
+            if gen is not None and gen != self._idle_gen:
+                return
             self._idle_close_timer = None
             if self._closing or (self._last_payload is not None and self._last_payload[0]):
                 return
@@ -740,65 +814,90 @@ class HudOverlay:
     def start(self) -> None:
         if not self.enabled:
             return
-        qml_bin = shutil.which("qml6")
-        if not qml_bin or not HUD_QML_PATH.is_file():
-            logger.info("Qt6 HUD disabled (qml6 or hud_overlay.qml not found)")
-            self.enabled = False
-            return
-        if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
-            logger.info("Qt6 HUD disabled (no WAYLAND_DISPLAY or DISPLAY)")
+        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        has_display = has_wayland or bool(os.environ.get("DISPLAY"))
+        if not has_display:
+            logger.info("HUD disabled (no WAYLAND_DISPLAY or DISPLAY)")
             self.enabled = False
             return
 
-        self._qml_bin = qml_bin
+        self._qml_bin = shutil.which("qml6")
+        if has_wayland and HUD_NATIVE_PATH.is_file():
+            self._backend = "wayland"
+        elif self._qml_bin and HUD_QML_PATH.is_file():
+            self._backend = "qml6"
+        else:
+            logger.info("HUD disabled (neither wayland_hud.py nor qml6/hud_overlay.qml available)")
+            self.enabled = False
+            return
+
         self._can_spawn = True
         self.update(visible=False, state="idle", text="", hint="")
         if self.idle_close_sec <= 0:
             with self._lock:
                 self._spawn_proc_locked()
         else:
-            logger.info("Floating HUD ready in lazy low-RAM mode (idle close=%.0fs)", self.idle_close_sec)
+            logger.info(
+                "Floating HUD ready in lazy low-RAM mode (backend=%s, idle close=%.0fs)",
+                self._backend,
+                self.idle_close_sec,
+            )
 
     def update(self, visible: bool, state: str, text: str = "", hint: str = "", auto_clear_sec: float = 0.0) -> None:
-        if not self.enabled or self._closing:
-            return
         payload = (visible, state, text, hint)
         with self._lock:
-            if self._closing:
+            if not self.enabled or self._closing:
                 return
+            self._hide_gen += 1
             if self._hide_timer is not None:
                 self._hide_timer.cancel()
                 self._hide_timer = None
-            if visible and self._idle_close_timer is not None:
-                self._idle_close_timer.cancel()
-                self._idle_close_timer = None
-            if payload != self._last_payload:
-                self._last_payload = payload
-                tmp = self.state_path.with_suffix(".json.tmp")
-                tmp.write_text(
-                    json.dumps({"visible": visible, "state": state, "text": text, "hint": hint}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                os.replace(tmp, self.state_path)
-            if visible and self._can_spawn and self.proc is None:
-                self._spawn_proc_locked()
-            if not visible and self._can_spawn and self.idle_close_sec > 0 and self.proc is not None:
+            if visible:
+                self._idle_gen += 1
+                self._signal_respawns = 0
                 if self._idle_close_timer is not None:
                     self._idle_close_timer.cancel()
-                t_idle = threading.Timer(self.idle_close_sec, self._on_idle_close)
+                    self._idle_close_timer = None
+            raw_json: str | None = None
+            if payload != self._last_payload:
+                self._last_payload = payload
+                raw_json = self._write_state_json_locked(payload)
+            if visible and self._can_spawn and self.proc is None:
+                self._spawn_proc_locked()
+            elif raw_json is not None:
+                self._push_stdin_locked(raw_json)
+            if not visible and self._can_spawn and self.idle_close_sec > 0 and self.proc is not None:
+                self._idle_gen += 1
+                if self._idle_close_timer is not None:
+                    self._idle_close_timer.cancel()
+                t_idle = threading.Timer(self.idle_close_sec, self._on_idle_close, args=(self._idle_gen,))
                 t_idle.daemon = True
                 self._idle_close_timer = t_idle
                 t_idle.start()
             if auto_clear_sec > 0:
-                t = threading.Timer(auto_clear_sec, self._on_auto_clear)
+                t = threading.Timer(auto_clear_sec, self._on_auto_clear, args=(self._hide_gen,))
                 t.daemon = True
                 self._hide_timer = t
                 t.start()
 
-    def _on_auto_clear(self) -> None:
+    def _on_auto_clear(self, gen: int) -> None:
         with self._lock:
+            if gen != self._hide_gen or not self.enabled or self._closing:
+                return
             self._hide_timer = None
-        self.update(visible=False, state="idle", text="", hint="")
+            payload = (False, "idle", "", "")
+            if payload != self._last_payload:
+                self._last_payload = payload
+                raw_json = self._write_state_json_locked(payload)
+                self._push_stdin_locked(raw_json)
+            if self._can_spawn and self.idle_close_sec > 0 and self.proc is not None:
+                self._idle_gen += 1
+                if self._idle_close_timer is not None:
+                    self._idle_close_timer.cancel()
+                t_idle = threading.Timer(self.idle_close_sec, self._on_idle_close, args=(self._idle_gen,))
+                t_idle.daemon = True
+                self._idle_close_timer = t_idle
+                t_idle.start()
 
     def close(self) -> None:
         self._closing = True
@@ -1064,6 +1163,7 @@ class ContinuousDictationDaemon:
         self.kbd = UInputPasteKeyboard()
         self.clipboard = ClipboardBackend()
         self.http = httpx.Client(timeout=60.0)
+        self._warmup_http = httpx.Client(timeout=60.0)
         self._restore_timer: threading.Timer | None = None
         self._saved_clip: str | None = None
         self._clip_lock = threading.Lock()
@@ -1181,7 +1281,7 @@ class ContinuousDictationDaemon:
         def _run() -> None:
             nonlocal warmup_done
             try:
-                resp = httpx.post(f"{self.server_url}/v1/models/load", timeout=60.0)
+                resp = self._warmup_http.post(f"{self.server_url}/v1/models/load")
                 resp.raise_for_status()
                 data = resp.json()
                 already = bool(data.get("already_loaded"))
@@ -1267,7 +1367,10 @@ class ContinuousDictationDaemon:
                 self._last_dictation_end = time.monotonic()
                 self.previewer.set_active(False)
                 if self.warm_mic:
-                    self.flush_requested = True
+                    if hasattr(self, "vad") and self.vad is not None:
+                        self.vad.flush()
+                        self._drain_vad_segments()
+                    self.flush_requested = False
                 else:
                     self.ondemand_stop.set()
                     thread_to_join = self.ondemand_thread
@@ -1448,6 +1551,12 @@ class ContinuousDictationDaemon:
             logger.warning("Cannot execute voice command %r without /dev/uinput", action.label)
             return False
         if action.kind == "key":
+            if action.ctrl and action.key in ("c", "x"):
+                with self._clip_lock:
+                    if self._restore_timer is not None:
+                        self._restore_timer.cancel()
+                        self._restore_timer = None
+                    self._saved_clip = None
             self.kbd.send_key(action.key, ctrl=action.ctrl, shift=action.shift, repeat=action.repeat)
             if action.key == "backspace" and not action.ctrl:
                 self._last_pasted_len = max(0, self._last_pasted_len - action.repeat)
@@ -1465,6 +1574,11 @@ class ContinuousDictationDaemon:
             self.kbd.send_key("backspace")
             self._last_pasted_len = 0
         elif action.kind == "copy_all":
+            with self._clip_lock:
+                if self._restore_timer is not None:
+                    self._restore_timer.cancel()
+                    self._restore_timer = None
+                self._saved_clip = None
             self.kbd.send_key("a", ctrl=True)
             time.sleep(0.03)
             self.kbd.send_key("c", ctrl=True)
@@ -1591,9 +1705,11 @@ class ContinuousDictationDaemon:
                         self._pending_segments = max(0, self._pending_segments - 1)
                         still_active = self.active
                         in_speech = self._in_speech
-                    if not in_speech:
+                        pending = self._pending_segments
+                    if not in_speech and pending == 0:
                         if still_active:
-                            self.hud.update(visible=True, state="listening", text="", hint="Listening...")
+                            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
+                            self.hud.update(visible=True, state="listening", text="", hint=hint)
                         else:
                             self.hud.update(visible=False, state="idle", text="", hint="")
             except Exception as exc:
@@ -1778,6 +1894,7 @@ class ContinuousDictationDaemon:
             self.hud.close()
             self.kbd.close()
             self.http.close()
+            self._warmup_http.close()
             self.pid_file.unlink(missing_ok=True)
             if self._owns_runtime_dir:
                 shutil.rmtree(self.runtime_dir, ignore_errors=True)
@@ -1788,7 +1905,7 @@ def test_buttons(seconds: float) -> None:
     if not dev:
         print("No Steam Deck HID input2 device found (VID:PID 28DE:1205).", file=sys.stderr)
         sys.exit(1)
-    print(f"Monitoring {dev} for {seconds:.0f}s — press R1/L1/L4/R4/L5/R5...")
+    print(f"Monitoring {dev} for {seconds:.0f}s — press {'/'.join(DECK_BUTTON_MAP)}...")
     fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
     prev = {k: False for k in DECK_BUTTON_MAP}
     end = time.monotonic() + seconds
