@@ -33,6 +33,7 @@ import queue
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -350,6 +351,42 @@ class UInputPasteKeyboard:
 
     def send_paste(self, with_shift: bool = False) -> None:
         self.send_key("v", ctrl=True, shift=with_shift, repeat=1)
+
+
+def _detect_display_env() -> dict[str, str]:
+    """Discover active WAYLAND_DISPLAY / DISPLAY dynamically (survives early boot before Plasma exports env)."""
+    found: dict[str, str] = {}
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+    wl = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if wl:
+        sock_path = wl if os.path.isabs(wl) else os.path.join(xdg_rt, wl)
+        if os.path.exists(sock_path):
+            found["WAYLAND_DISPLAY"] = wl
+    if "WAYLAND_DISPLAY" not in found and os.path.isdir(xdg_rt):
+        for candidate in sorted(glob.glob(os.path.join(xdg_rt, "wayland-*"))):
+            if candidate.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(candidate).st_mode):
+                    found["WAYLAND_DISPLAY"] = os.path.basename(candidate)
+                    break
+            except OSError:
+                continue
+
+    disp = os.environ.get("DISPLAY", "").strip()
+    if disp:
+        found["DISPLAY"] = disp
+    elif os.path.isdir("/tmp/.X11-unix"):
+        for candidate in sorted(glob.glob("/tmp/.X11-unix/X*")):
+            suffix = os.path.basename(candidate)[1:]
+            if suffix.isdigit():
+                found["DISPLAY"] = f":{suffix}"
+                break
+
+    if xdg_rt and "XDG_RUNTIME_DIR" not in os.environ and os.path.isdir(xdg_rt):
+        found["XDG_RUNTIME_DIR"] = xdg_rt
+    return found
 
 
 def _dbus_env() -> dict[str, str]:
@@ -674,6 +711,7 @@ class HudOverlay:
         self.proc: subprocess.Popen | None = None
         self._qml_bin: str | None = None
         self._backend: str = "none"  # "wayland" | "qml6" | "none"
+        self._wayland_failed: bool = False
         self._can_spawn = False
         self._lock = threading.Lock()
         self._hide_timer: threading.Timer | None = None
@@ -723,6 +761,7 @@ class HudOverlay:
                             self._spawn_proc_locked()
                     elif self._backend == "wayland" and self._qml_bin and HUD_QML_PATH.is_file():
                         logger.warning("Native Wayland HUD exited (rc=%s); falling back to qml6 HUD", rc)
+                        self._wayland_failed = True
                         self._backend = "qml6"
                         if self._last_payload is not None and self._last_payload[0] and self._can_spawn:
                             self._spawn_proc_locked()
@@ -736,7 +775,21 @@ class HudOverlay:
         """Spawn HUD overlay process; caller must hold self._lock."""
         if not self._can_spawn or self._closing or self.proc is not None:
             return
+        disp_env = _detect_display_env()
+        has_wayland = "WAYLAND_DISPLAY" in disp_env
+        has_x11 = "DISPLAY" in disp_env
+        if not has_wayland and not has_x11:
+            return
+
+        if has_wayland and HUD_NATIVE_PATH.is_file() and not self._wayland_failed:
+            self._backend = "wayland"
+        elif self._qml_bin and HUD_QML_PATH.is_file():
+            self._backend = "qml6"
+        else:
+            return
+
         env = os.environ.copy()
+        env.update(disp_env)
         try:
             if self._backend == "wayland":
                 proc = subprocess.Popen(
@@ -754,7 +807,11 @@ class HudOverlay:
                     self._push_stdin_locked(
                         json.dumps({"visible": v, "state": s, "text": t, "hint": h}, ensure_ascii=False)
                     )
-                logger.info("Native Wayland LayerShell HUD started (pid=%d, zero-polling)", proc.pid)
+                logger.info(
+                    "Native Wayland LayerShell HUD started (pid=%d, display=%s, zero-polling)",
+                    proc.pid,
+                    disp_env["WAYLAND_DISPLAY"],
+                )
                 return
 
             if not self._qml_bin:
@@ -762,7 +819,7 @@ class HudOverlay:
             env["QML_XHR_ALLOW_FILE_READ"] = "1"
             env.setdefault("QML_DISABLE_DISK_CACHE", "1")
             env.setdefault("QT_QUICK_BACKEND", "software")
-            if env.get("WAYLAND_DISPLAY"):
+            if has_wayland:
                 env.setdefault("QT_QPA_PLATFORM", "wayland")
             proc = subprocess.Popen(
                 [self._qml_bin, "--transparent", "--quiet", str(HUD_QML_PATH), "--", str(self.state_path)],
@@ -814,32 +871,28 @@ class HudOverlay:
     def start(self) -> None:
         if not self.enabled:
             return
-        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
-        has_display = has_wayland or bool(os.environ.get("DISPLAY"))
-        if not has_display:
-            logger.info("HUD disabled (no WAYLAND_DISPLAY or DISPLAY)")
-            self.enabled = False
-            return
-
         self._qml_bin = shutil.which("qml6")
-        if has_wayland and HUD_NATIVE_PATH.is_file():
-            self._backend = "wayland"
-        elif self._qml_bin and HUD_QML_PATH.is_file():
-            self._backend = "qml6"
-        else:
+        has_native = HUD_NATIVE_PATH.is_file()
+        has_qml = bool(self._qml_bin and HUD_QML_PATH.is_file())
+        if not has_native and not has_qml:
             logger.info("HUD disabled (neither wayland_hud.py nor qml6/hud_overlay.qml available)")
             self.enabled = False
             return
 
         self._can_spawn = True
         self.update(visible=False, state="idle", text="", hint="")
-        if self.idle_close_sec <= 0:
+        disp_env = _detect_display_env()
+        if "WAYLAND_DISPLAY" in disp_env and has_native:
+            self._backend = "wayland"
+        elif has_qml:
+            self._backend = "qml6"
+        if self.idle_close_sec <= 0 and disp_env:
             with self._lock:
                 self._spawn_proc_locked()
         else:
             logger.info(
                 "Floating HUD ready in lazy low-RAM mode (backend=%s, idle close=%.0fs)",
-                self._backend,
+                self._backend if disp_env else "auto-detect",
                 self.idle_close_sec,
             )
 

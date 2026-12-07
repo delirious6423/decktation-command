@@ -520,6 +520,33 @@ class TestDictationDaemonHelpers(unittest.TestCase):
         self.assertIsNone(daemon._restore_timer)
         self.assertIsNone(daemon._saved_clip)
 
+    def test_hud_survives_early_boot_without_display_env_and_discovers_wayland_socket(self) -> None:
+        import os
+        import socket
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Simulate early boot: no WAYLAND_DISPLAY / DISPLAY in env
+            clean_env = {"XDG_RUNTIME_DIR": tmp}
+            with patch.dict(os.environ, clean_env, clear=True):
+                hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+                hud.start()
+                # Must stay enabled so HUD works once compositor starts
+                self.assertTrue(hud.enabled)
+                self.assertTrue(hud._can_spawn)
+
+                # Now Wayland compositor creates wayland-0 socket
+                sock_path = Path(tmp) / "wayland-0"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    srv.bind(str(sock_path))
+                    detected = dictation_daemon._detect_display_env()
+                    self.assertEqual(detected.get("WAYLAND_DISPLAY"), "wayland-0")
+                finally:
+                    srv.close()
+                hud.close()
+
 
 class TestVoiceCommands(unittest.TestCase):
     def test_standalone_action_commands_en_and_zh(self) -> None:
