@@ -1133,5 +1133,133 @@ class TestVoiceCommands(unittest.TestCase):
             hud.close()
 
 
+    def test_terminal_detection_auto_shift_v_and_sigtstp_safe_clear(self) -> None:
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        self.assertTrue(dictation_daemon.is_terminal_window_class("konsole org.kde.konsole"))
+        self.assertTrue(dictation_daemon.is_terminal_window_class("Alacritty"))
+        self.assertTrue(dictation_daemon.is_terminal_window_class("com.mitchellh.ghostty"))
+        self.assertTrue(dictation_daemon.is_terminal_window_class("org.wezfurlong.wezterm"))
+        self.assertFalse(dictation_daemon.is_terminal_window_class("Navigator firefox"))
+        self.assertFalse(dictation_daemon.is_terminal_window_class("discord"))
+        self.assertFalse(dictation_daemon.is_terminal_window_class(None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon._clip_lock = threading.Lock()
+            daemon.runtime_dir = Path(tmp)
+            daemon.active = False
+            daemon._in_speech = False
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._restore_timer = None
+            daemon._saved_clip = None
+            daemon._last_pasted_len = 0
+            daemon._last_pasted_in_terminal = False
+            daemon.vad = SimpleNamespace(reset=lambda: None)
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+
+            paste_shifts: list[bool] = []
+            sent_keys: list[tuple[str, bool, int]] = []
+            daemon.kbd = SimpleNamespace(
+                available=True,
+                send_paste=lambda with_shift=False: paste_shifts.append(with_shift),
+                send_key=lambda key, ctrl=False, shift=False, repeat=1: sent_keys.append((key, ctrl, repeat)),
+            )
+            daemon.clipboard = SimpleNamespace(
+                snapshot=lambda: dictation_daemon.ClipboardSnapshot("text/plain", "prior"),
+                set_text=lambda _t: True,
+                restore=lambda _s: True,
+            )
+
+            # 1. Focused Konsole auto-selects Ctrl+Shift+V and NEVER sends Ctrl+Z (SIGTSTP) on >120-char Clear
+            long_cmd = "echo " + ("a" * 150)
+            with patch.object(dictation_daemon, "detect_active_window_class", return_value="org.kde.konsole"), patch.object(
+                dictation_daemon, "RESTORE_CLIPBOARD", False
+            ):
+                daemon._paste_text(long_cmd)
+                self.assertEqual(paste_shifts, [True])
+                self.assertTrue(daemon._last_pasted_in_terminal)
+                expected_len = daemon._last_pasted_len
+                self.assertGreater(expected_len, 120)
+
+                daemon.clear_last_segment()
+                self.assertEqual(sent_keys, [("backspace", False, expected_len)])
+
+            # 2. Focused Firefox auto-selects Ctrl+V and still uses Ctrl+Z undo for >120-char Clear
+            paste_shifts.clear()
+            sent_keys.clear()
+            with patch.object(dictation_daemon, "detect_active_window_class", return_value="firefox"), patch.object(
+                dictation_daemon, "RESTORE_CLIPBOARD", False
+            ):
+                daemon._paste_text(long_cmd)
+                self.assertEqual(paste_shifts, [False])
+                self.assertFalse(daemon._last_pasted_in_terminal)
+                daemon.clear_last_segment()
+                self.assertEqual(sent_keys, [("z", True, 1)])
+            daemon.hud.close()
+
+        # 3. KDE Plasma 6 Wayland fallback uses KWin Scripting D-Bus + journalctl and always unloads
+        kwin_calls: list[list[str]] = []
+        captured_marker: list[str] = []
+
+        def fake_kwin_run(cmd, **_kw):
+            kwin_calls.append(list(cmd))
+            if "org.kde.kwin.Scripting.loadScript" in cmd:
+                js_text = Path(cmd[4]).read_text(encoding="utf-8")
+                m = dictation_daemon.re.search(r"DECKVOX_WIN:[^:]+:", js_text)
+                assert m is not None
+                captured_marker.append(m.group(0))
+                return SimpleNamespace(returncode=0, stdout="7\n")
+            if "/Scripting/Script7" in cmd:
+                return SimpleNamespace(returncode=0, stdout="")
+            if cmd[0].endswith("journalctl"):
+                return SimpleNamespace(returncode=0, stdout=f"{captured_marker[0]}org.kde.konsole\n")
+            if "org.kde.kwin.Scripting.unloadScript" in cmd:
+                return SimpleNamespace(returncode=0, stdout="true\n")
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with patch.object(dictation_daemon.shutil, "which", return_value="/usr/bin/journalctl"), patch.object(
+            dictation_daemon.subprocess, "run", side_effect=fake_kwin_run
+        ):
+            cls = dictation_daemon._kwin_scripting_active_window_class("/usr/bin/qdbus6", {})
+            self.assertEqual(cls, "org.kde.konsole")
+            self.assertTrue(dictation_daemon.is_terminal_window_class(cls))
+            self.assertTrue(any("org.kde.kwin.Scripting.unloadScript" in c for c in kwin_calls))
+
+    def test_binary_png_clipboard_snapshot_and_restore(self) -> None:
+        import os
+
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR_FAKE_SCREENSHOT"
+        backend = dictation_daemon.ClipboardBackend()
+        backend.wl_paste = "/usr/bin/wl-paste"
+        backend.wl_copy = "/usr/bin/wl-copy"
+
+        calls: list[tuple[list[str], object]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs.get("input")))
+            if "--list-types" in cmd:
+                return SimpleNamespace(returncode=0, stdout="image/png\ntext/plain\n")
+            if "--type" in cmd and "wl-paste" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=png_bytes)
+            return SimpleNamespace(returncode=0, stdout=b"")
+
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=False), patch(
+            "dictation_daemon.subprocess.run", side_effect=fake_run
+        ):
+            snap = backend.snapshot()
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertEqual(snap.mime, "image/png")
+            self.assertEqual(snap.data, png_bytes)
+
+            ok = backend.restore(snap)
+            self.assertTrue(ok)
+            self.assertEqual(calls[-1][0], ["/usr/bin/wl-copy", "--type", "image/png"])
+            self.assertEqual(calls[-1][1], png_bytes)
+
 if __name__ == "__main__":
     unittest.main()
