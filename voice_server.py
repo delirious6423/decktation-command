@@ -115,6 +115,7 @@ NUM_THREADS = max(1, _cfg_int("VOICE_NUM_THREADS", "num_threads", 4))
 MAX_UPLOAD_BYTES = int(_cfg_float("VOICE_MAX_UPLOAD_MB", "max_upload_mb", 25.0) * 1024 * 1024)
 FFMPEG_TIMEOUT_SEC = _cfg_float("VOICE_FFMPEG_TIMEOUT", "ffmpeg_timeout", 30.0)
 HOTWORDS = _cfg_str("VOICE_HOTWORDS", "hotwords", "")
+DEFAULT_LANGUAGE = _cfg_str("VOICE_LANGUAGE", "language", "").strip()
 
 SUPPORTED_TRANSCRIPTION_FORMATS = {"json", "text"}
 
@@ -420,6 +421,7 @@ async def health():
         "idle_seconds": idle_sec,
         "last_load_seconds": asr_last_load_sec,
         "num_threads": NUM_THREADS,
+        "language": DEFAULT_LANGUAGE or None,
         "current_rss_mb": _current_rss_mb(),
         "peak_rss_mb": _peak_rss_mb(),
     }
@@ -453,7 +455,13 @@ async def unload_models():
     }
 
 
-async def _transcribe_samples(samples: np.ndarray, sr: int, model_name: str, response_format: str):
+async def _transcribe_samples(
+    samples: np.ndarray,
+    sr: int,
+    model_name: str,
+    response_format: str,
+    language: str = "",
+):
     global asr_last_used
     if not ENABLE_ASR:
         raise HTTPException(status_code=503, detail="ASR engine is disabled")
@@ -468,17 +476,19 @@ async def _transcribe_samples(samples: np.ndarray, sr: int, model_name: str, res
         return {"text": "", "model": model_name, "audio_seconds": 0.0, "latency_ms": 0.0, "rtf": 0.0}
 
     audio_dur = len(samples) / float(sr) if sr else 0.0
+    eff_language = (language or DEFAULT_LANGUAGE).strip()
 
     async with asr_lock:
         engine, _ = await _load_asr_locked()
 
         def _run_asr() -> str:
             stream = engine.create_stream()
+            if eff_language and hasattr(stream, "set_option"):
+                stream.set_option("language", eff_language)
             stream.accept_waveform(sr, samples)
             engine.decode_stream(stream)
             text = _clean_asr_text(stream.result.text)
             del stream
-            _trim_malloc_only()
             return text
 
         t0 = time.perf_counter()
@@ -505,6 +515,7 @@ async def transcribe(
     file: UploadFile = File(...),
     model: str = Form(default="qwen3-asr-0.6b-int8"),
     response_format: str = Form(default="json"),
+    language: str = Form(default=""),
 ):
     if not ENABLE_ASR:
         raise HTTPException(status_code=503, detail="ASR engine is disabled")
@@ -513,11 +524,11 @@ async def transcribe(
         raise HTTPException(status_code=400, detail="Empty audio upload")
 
     samples, sr = await asyncio.to_thread(_decode_to_16k_mono_float32, raw, file.filename or "audio.wav")
-    return await _transcribe_samples(samples, sr, model, response_format)
+    return await _transcribe_samples(samples, sr, model, response_format, language=language)
 
 
 @app.post("/v1/audio/transcriptions/pcm16")
-async def transcribe_pcm16(request: Request):
+async def transcribe_pcm16(request: Request, language: str = ""):
     """Low-overhead raw 16 kHz mono s16le PCM endpoint for continuous local dictation."""
     if not ENABLE_ASR:
         raise HTTPException(status_code=503, detail="ASR engine is disabled")
@@ -527,7 +538,7 @@ async def transcribe_pcm16(request: Request):
 
     usable = raw[: len(raw) - (len(raw) % 2)]
     samples = np.frombuffer(usable, dtype="<i2").astype(np.float32) / 32768.0
-    return await _transcribe_samples(samples, 16000, ASR_DIR.name, "json")
+    return await _transcribe_samples(samples, 16000, ASR_DIR.name, "json", language=language)
 
 
 def main() -> None:

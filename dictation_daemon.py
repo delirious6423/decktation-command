@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import dataclasses
+import datetime
 import fcntl
 import glob
 import io
@@ -41,6 +43,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -139,6 +142,7 @@ HUD_QML_PATH = BASE_DIR / "hud_overlay.qml"
 HUD_NATIVE_PATH = BASE_DIR / "wayland_hud.py"
 ENABLE_HUD = _cfg_bool("DICTATION_HUD", "hud", True)
 HUD_IDLE_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_HUD_IDLE_CLOSE", "hud_idle_close_seconds", 60.0))
+HUD_COMMIT_HOLD_SEC = max(0.5, _cfg_float("DICTATION_HUD_COMMIT_HOLD", "hud_commit_hold_seconds", 4.0))
 ENABLE_LIVE_PREVIEW = _cfg_bool("DICTATION_LIVE_PREVIEW", "live_preview", False)
 ENABLE_VOICE_COMMANDS = _cfg_bool("DICTATION_VOICE_COMMANDS", "voice_commands", True)
 CHINESE_VARIANT = _cfg_str("DICTATION_CHINESE_VARIANT", "chinese_variant", "none").strip().lower()
@@ -154,10 +158,21 @@ RESTORE_CLIPBOARD = _cfg_bool("DICTATION_RESTORE_CLIPBOARD", "restore_clipboard"
 PASTE_WITH_SHIFT = _cfg_bool("DICTATION_PASTE_SHIFT", "paste_with_shift", False)
 PLAY_CHIMES = _cfg_bool("DICTATION_CHIMES", "chimes", True)
 SEND_NOTIFICATIONS = _cfg_bool("DICTATION_NOTIFY", "notify", True)
-MIN_SILENCE_SEC = _cfg_float("DICTATION_MIN_SILENCE", "min_silence", 0.52)
-MIN_SPEECH_SEC = _cfg_float("DICTATION_MIN_SPEECH", "min_speech", 0.25)
-VAD_THRESHOLD = _cfg_float("DICTATION_VAD_THRESHOLD", "vad_threshold", 0.50)
-PREROLL_FRAMES = _cfg_int("DICTATION_PREROLL_FRAMES", "preroll_frames", 10)  # 10 * 32 ms = 320 ms
+MIN_SILENCE_SEC = _cfg_float("DICTATION_MIN_SILENCE", "min_silence", 0.70)
+MIN_SPEECH_SEC = _cfg_float("DICTATION_MIN_SPEECH", "min_speech", 0.15)
+VAD_THRESHOLD = _cfg_float("DICTATION_VAD_THRESHOLD", "vad_threshold", 0.45)
+MIN_SEGMENT_SEC = max(0.0, _cfg_float("DICTATION_MIN_SEGMENT_SEC", "min_segment_sec", 0.10))
+ASR_LANGUAGE = _cfg_str("DICTATION_LANGUAGE", "language", "").strip()
+DEBUG_DUMP_DIR = _cfg_str("DICTATION_DEBUG_DUMP_DIR", "debug_dump_dir", "").strip()
+STITCH_SEGMENTS = _cfg_bool("DICTATION_STITCH_SEGMENTS", "stitch_segments", True)
+STITCH_MERGE_WAIT_SEC = max(0.0, _cfg_float("DICTATION_STITCH_MERGE_WAIT", "stitch_merge_wait_seconds", 0.35))
+STITCH_MAX_GAP_SEC = max(0.0, _cfg_float("DICTATION_STITCH_MAX_GAP", "stitch_max_gap_seconds", 1.20))
+STITCH_MAX_DURATION_SEC = max(1.0, _cfg_float("DICTATION_STITCH_MAX_DURATION", "stitch_max_duration_seconds", 12.0))
+STITCH_PUNCTUATION = _cfg_bool("DICTATION_STITCH_PUNCTUATION", "stitch_punctuation", True)
+STITCH_SENTENCE_PAUSE_SEC = max(0.0, _cfg_float("DICTATION_STITCH_SENTENCE_PAUSE", "stitch_sentence_pause_seconds", 1.50))
+STITCH_LOWERCASE_CONTINUATION = _cfg_bool("DICTATION_STITCH_LOWERCASE", "stitch_lowercase_continuation", True)
+SEGMENT_PAD_MS = max(0, _cfg_int("DICTATION_SEGMENT_PAD_MS", "segment_pad_ms", 160))
+PREROLL_FRAMES = _cfg_int("DICTATION_PREROLL_FRAMES", "preroll_frames", 15)  # 15 * 32 ms = 480 ms
 SAMPLE_RATE = 16000
 WINDOW_SIZE = 512  # 32 ms @ 16 kHz
 
@@ -275,6 +290,7 @@ class UInputPasteKeyboard:
     def __init__(self) -> None:
         self.fd: int | None = None
         self.available: bool = False
+        self._io_lock = threading.Lock()
 
     def open(self) -> bool:
         if self.fd is not None:
@@ -302,17 +318,18 @@ class UInputPasteKeyboard:
             raise
 
     def close(self) -> None:
-        self.available = False
-        if self.fd is not None:
-            try:
-                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
-            except Exception:
-                pass
-            try:
-                os.close(self.fd)
-            except Exception:
-                pass
-            self.fd = None
+        with self._io_lock:
+            self.available = False
+            if self.fd is not None:
+                try:
+                    fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+                except Exception:
+                    pass
+                try:
+                    os.close(self.fd)
+                except Exception:
+                    pass
+                self.fd = None
 
     def _emit(self, ev_type: int, code: int, value: int) -> None:
         assert self.fd is not None
@@ -322,32 +339,33 @@ class UInputPasteKeyboard:
         os.write(self.fd, struct.pack("<qqHHi", sec, usec, ev_type, code, value))
 
     def send_key(self, key_name: str, ctrl: bool = False, shift: bool = False, repeat: int = 1) -> None:
-        if not self.available or self.fd is None:
-            return
         keycode = KEY_NAME_MAP.get(key_name.lower())
         if keycode is None:
             return
-        for _ in range(max(1, repeat)):
-            if ctrl:
-                self._emit(EV_KEY, KEY_LEFTCTRL, 1)
-            if shift:
-                self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
-            if ctrl or shift:
+        with self._io_lock:
+            if not self.available or self.fd is None:
+                return
+            for _ in range(max(1, repeat)):
+                if ctrl:
+                    self._emit(EV_KEY, KEY_LEFTCTRL, 1)
+                if shift:
+                    self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
+                if ctrl or shift:
+                    self._emit(EV_SYN, SYN_REPORT, 0)
+                    time.sleep(0.008)
+
+                self._emit(EV_KEY, keycode, 1)
                 self._emit(EV_SYN, SYN_REPORT, 0)
-                time.sleep(0.008)
+                time.sleep(0.012)
 
-            self._emit(EV_KEY, keycode, 1)
-            self._emit(EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.012)
-
-            self._emit(EV_KEY, keycode, 0)
-            if shift:
-                self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
-            if ctrl:
-                self._emit(EV_KEY, KEY_LEFTCTRL, 0)
-            self._emit(EV_SYN, SYN_REPORT, 0)
-            if repeat > 1:
-                time.sleep(0.008)
+                self._emit(EV_KEY, keycode, 0)
+                if shift:
+                    self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
+                if ctrl:
+                    self._emit(EV_KEY, KEY_LEFTCTRL, 0)
+                self._emit(EV_SYN, SYN_REPORT, 0)
+                if repeat > 1:
+                    time.sleep(0.008)
 
     def send_paste(self, with_shift: bool = False) -> None:
         self.send_key("v", ctrl=True, shift=with_shift, repeat=1)
@@ -646,6 +664,113 @@ def _needs_trailing_space(text: str) -> bool:
     return cat.startswith(("L", "N", "P"))
 
 
+@dataclasses.dataclass
+class CapturedSegment:
+    """A VAD-emitted speech segment with sample-accurate timeline metadata."""
+
+    samples: np.ndarray
+    gap_sec: float | None = None
+    start_sample: int | None = None
+
+
+def merge_audio_segments(
+    prev: CapturedSegment,
+    nxt: CapturedSegment,
+    *,
+    max_gap_sec: float = STITCH_MAX_GAP_SEC,
+    max_duration_sec: float = STITCH_MAX_DURATION_SEC,
+    sample_rate: int = SAMPLE_RATE,
+) -> CapturedSegment | None:
+    """Merge two adjacent speech segments when separated by a short pause and within the duration cap."""
+    if nxt.gap_sec is None or nxt.gap_sec > max_gap_sec:
+        return None
+    silence_sec = min(max(0.0, nxt.gap_sec), 0.35)
+    silence_len = int(round(silence_sec * sample_rate))
+    total_samples = len(prev.samples) + silence_len + len(nxt.samples)
+    if (total_samples / float(sample_rate)) > max_duration_sec:
+        return None
+    if silence_len > 0:
+        merged = np.concatenate([prev.samples, np.zeros(silence_len, dtype=np.float32), nxt.samples])
+    else:
+        merged = np.concatenate([prev.samples, nxt.samples])
+    return CapturedSegment(
+        samples=merged,
+        gap_sec=prev.gap_sec,
+        start_sample=prev.start_sample,
+    )
+
+
+def _lowercase_continuation_start(text: str) -> str:
+    """Lowercase the first Latin letter of a mid-sentence continuation unless it is 'I' or an acronym."""
+    if not text:
+        return text
+    first = text[0]
+    if not ("A" <= first <= "Z"):
+        return text
+    idx = 0
+    while idx < len(text) and (text[idx].isalpha() or text[idx] == "'"):
+        idx += 1
+    lead_word = text[:idx]
+    if lead_word == "I" or lead_word.startswith("I'"):
+        return text
+    upper_count = sum(1 for ch in lead_word if "A" <= ch <= "Z")
+    if upper_count >= 2:
+        return text
+    return first.lower() + text[1:]
+
+
+def stitch_transcript_pair(
+    prev_text: str,
+    next_text: str,
+    gap_sec: float | None,
+    *,
+    sentence_pause_sec: float = STITCH_SENTENCE_PAUSE_SEC,
+    lowercase_continuation: bool = STITCH_LOWERCASE_CONTINUATION,
+) -> tuple[str, str]:
+    """Remove a spurious mid-sentence period between independently decoded chunks on short pauses.
+
+    Uses pause duration (not capitalization, since every chunk starts capitalized) as the
+    sentence-boundary signal. Preserves explicit '?', '!', '...', ':', ';' and long pauses.
+    """
+    if not prev_text or not next_text:
+        return prev_text, next_text
+    if gap_sec is None or gap_sec >= sentence_pause_sec:
+        return prev_text, next_text
+    if prev_text.endswith(".") and not prev_text.endswith(".."):
+        new_prev = prev_text[:-1].rstrip()
+        new_next = _lowercase_continuation_start(next_text) if lowercase_continuation else next_text
+        return new_prev, new_next
+    return prev_text, next_text
+
+
+def join_stitched_transcripts(
+    items: list[tuple[str, float | None]],
+    *,
+    sentence_pause_sec: float = STITCH_SENTENCE_PAUSE_SEC,
+    lowercase_continuation: bool = STITCH_LOWERCASE_CONTINUATION,
+) -> str:
+    """Join a sequence of (transcript, gap_sec_before_item) pairs with pause-aware stitching."""
+    cleaned = [(text.strip(), gap) for text, gap in items if text and text.strip()]
+    if not cleaned:
+        return ""
+    out_parts: list[str] = [cleaned[0][0]]
+    for text, gap in cleaned[1:]:
+        prev_stitched, next_stitched = stitch_transcript_pair(
+            out_parts[-1],
+            text,
+            gap,
+            sentence_pause_sec=sentence_pause_sec,
+            lowercase_continuation=lowercase_continuation,
+        )
+        out_parts[-1] = prev_stitched
+        out_parts.append(next_stitched)
+    result = out_parts[0]
+    for part in out_parts[1:]:
+        sep = " " if _needs_trailing_space(result) else ""
+        result = f"{result}{sep}{part}"
+    return result
+
+
 def decode_deck_button(pkt: bytes, button: str) -> bool | None:
     """Return pressed state for a Steam Deck button from a 64-byte HID input2 report, or None if unrelated."""
     if len(pkt) < 16 or pkt[2] != 0x09 or pkt[3] != 0x40:
@@ -704,10 +829,12 @@ class HudOverlay:
         runtime_dir: Path,
         enabled: bool = ENABLE_HUD,
         idle_close_sec: float = HUD_IDLE_CLOSE_SEC,
+        on_action: Callable[[str], None] | None = None,
     ) -> None:
         self.state_path = runtime_dir / "hud_state.json"
         self.enabled = enabled
         self.idle_close_sec = max(0.0, idle_close_sec)
+        self.on_action = on_action
         self.proc: subprocess.Popen | None = None
         self._qml_bin: str | None = None
         self._backend: str = "none"  # "wayland" | "qml6" | "none"
@@ -720,16 +847,50 @@ class HudOverlay:
         self._idle_gen: int = 0
         self._expected_exits: set[int] = set()
         self._signal_respawns: int = 0
-        self._last_payload: tuple[bool, str, str, str] | None = None
+        self._last_payload: tuple[bool, str, str, str, bool] | None = None
         self._closing = False
 
-    def _write_state_json_locked(self, payload: tuple[bool, str, str, str]) -> str:
-        visible, state, text, hint = payload
-        raw = json.dumps({"visible": visible, "state": state, "text": text, "hint": hint}, ensure_ascii=False)
+    def _write_state_json_locked(self, payload: tuple[bool, str, str, str, bool]) -> str:
+        visible, state, text, hint, can_clear = payload
+        raw = json.dumps(
+            {"visible": visible, "state": state, "text": text, "hint": hint, "can_clear": can_clear},
+            ensure_ascii=False,
+        )
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(raw, encoding="utf-8")
         os.replace(tmp, self.state_path)
         return raw
+
+    def _dispatch_action_line(self, line: str) -> bool:
+        action: str | None = None
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict) and isinstance(parsed.get("action"), str):
+                    action = parsed["action"].strip()
+            except Exception:
+                pass
+        elif "DECKVOX_ACTION:" in line:
+            action = line.split("DECKVOX_ACTION:", 1)[1].strip()
+        if not action:
+            return False
+        if self.on_action is not None:
+            try:
+                self.on_action(action)
+            except Exception as exc:
+                logger.warning("HUD action callback failed (%s): %s", action, exc)
+        return True
+
+    def _watch_stdout(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout is None:
+                return
+            for raw_line in proc.stdout:
+                line = raw_line.decode(errors="ignore").strip()
+                if line:
+                    self._dispatch_action_line(line)
+        except Exception:
+            pass
 
     def _push_stdin_locked(self, raw_json: str) -> None:
         if self._backend != "wayland" or self.proc is None or self.proc.stdin is None:
@@ -745,7 +906,7 @@ class HudOverlay:
             if proc.stderr is not None:
                 for raw_line in proc.stderr:
                     line = raw_line.decode(errors="ignore").strip()
-                    if line:
+                    if line and not self._dispatch_action_line(line):
                         logger.debug("HUD stderr: %s", line)
             rc = proc.wait()
             with self._lock:
@@ -796,16 +957,20 @@ class HudOverlay:
                     [sys.executable, str(HUD_NATIVE_PATH)],
                     env=env,
                     stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     start_new_session=True,
                 )
                 self.proc = proc
+                threading.Thread(target=self._watch_stdout, args=(proc,), daemon=True).start()
                 threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
                 if self._last_payload is not None:
-                    v, s, t, h = self._last_payload
+                    v, s, t, h, cc = self._last_payload
                     self._push_stdin_locked(
-                        json.dumps({"visible": v, "state": s, "text": t, "hint": h}, ensure_ascii=False)
+                        json.dumps(
+                            {"visible": v, "state": s, "text": t, "hint": h, "can_clear": cc},
+                            ensure_ascii=False,
+                        )
                     )
                 logger.info(
                     "Native Wayland LayerShell HUD started (pid=%d, display=%s, zero-polling)",
@@ -822,13 +987,14 @@ class HudOverlay:
             if has_wayland:
                 env.setdefault("QT_QPA_PLATFORM", "wayland")
             proc = subprocess.Popen(
-                [self._qml_bin, "--transparent", "--quiet", str(HUD_QML_PATH), "--", str(self.state_path)],
+                [self._qml_bin, "--transparent", str(HUD_QML_PATH), "--", str(self.state_path)],
                 env=env,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
             self.proc = proc
+            threading.Thread(target=self._watch_stdout, args=(proc,), daemon=True).start()
             threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
             logger.info("Floating Wayland LayerShell HUD started (pid=%d, qml6)", proc.pid)
         except OSError as exc:
@@ -896,11 +1062,27 @@ class HudOverlay:
                 self.idle_close_sec,
             )
 
-    def update(self, visible: bool, state: str, text: str = "", hint: str = "", auto_clear_sec: float = 0.0) -> None:
-        payload = (visible, state, text, hint)
+    def update(
+        self,
+        visible: bool,
+        state: str,
+        text: str = "",
+        hint: str = "",
+        auto_clear_sec: float = 0.0,
+        can_clear: bool | None = None,
+    ) -> None:
         with self._lock:
             if not self.enabled or self._closing:
                 return
+            if can_clear is None:
+                eff_can_clear = (
+                    bool(self._last_payload[4])
+                    if (visible and state != "idle" and self._last_payload is not None)
+                    else False
+                )
+            else:
+                eff_can_clear = bool(can_clear) and visible
+            payload = (visible, state, text, hint, eff_can_clear)
             self._hide_gen += 1
             if self._hide_timer is not None:
                 self._hide_timer.cancel()
@@ -938,7 +1120,7 @@ class HudOverlay:
             if gen != self._hide_gen or not self.enabled or self._closing:
                 return
             self._hide_timer = None
-            payload = (False, "idle", "", "")
+            payload = (False, "idle", "", "", False)
             if payload != self._last_payload:
                 self._last_payload = payload
                 raw_json = self._write_state_json_locked(payload)
@@ -1187,16 +1369,19 @@ class ContinuousDictationDaemon:
         self.zh_converter = build_chinese_converter(CHINESE_VARIANT)
         if self.zh_converter is not None:
             logger.info("Chinese script conversion enabled: %s", CHINESE_VARIANT)
-        self.hud = HudOverlay(self.runtime_dir, enabled=ENABLE_HUD)
+        self.stop_event = threading.Event()
+        self.cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self.hud = HudOverlay(
+            self.runtime_dir,
+            enabled=ENABLE_HUD,
+            on_action=self.cmd_queue.put,
+        )
         self.previewer = StreamingPreviewer(
             PREVIEW_MODEL_DIR,
             self.hud,
             enabled=ENABLE_LIVE_PREVIEW,
             converter=self.zh_converter,
         )
-
-        self.stop_event = threading.Event()
-        self.cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.active = False
         self.state_lock = threading.Lock()
         self.preroll: collections.deque[np.ndarray] = collections.deque(maxlen=max(1, PREROLL_FRAMES))
@@ -1205,8 +1390,15 @@ class ContinuousDictationDaemon:
         self._pending_segments = 0
         self.flush_requested = False
         self._mic_wake_event = threading.Event()
+        self._mic_ready_event = threading.Event()
+        self._mic_reader_alive = False
         self._last_dictation_end: float = 0.0
         self._last_speech_ts: float = 0.0
+        self._last_vad_end_sample: int | None = None
+        self._segment_flush_event = threading.Event()
+        self.debug_dump_dir: Path | None = Path(DEBUG_DUMP_DIR).expanduser() if DEBUG_DUMP_DIR else None
+        self._debug_seq: int = 0
+        self._debug_lock = threading.Lock()
 
         # On-demand capture thread controls (when warm_mic=False)
         self.ondemand_thread: threading.Thread | None = None
@@ -1282,19 +1474,90 @@ class ContinuousDictationDaemon:
             hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
             self.hud.update(visible=True, state="listening", text="", hint=hint)
 
+    def _dump_debug_segment(
+        self,
+        samples: np.ndarray,
+        *,
+        duration_sec: float,
+        gap_sec: float | None,
+        discarded: bool = False,
+        raw_text: str | None = None,
+        final_text: str | None = None,
+        latency_ms: float | None = None,
+        rtf: float | None = None,
+    ) -> Path | None:
+        dump_dir = getattr(self, "debug_dump_dir", None)
+        if dump_dir is None:
+            return None
+        debug_lock = getattr(self, "_debug_lock", None)
+        if debug_lock is None:
+            debug_lock = threading.Lock()
+            self._debug_lock = debug_lock
+        try:
+            with debug_lock:
+                dump_dir.mkdir(parents=True, exist_ok=True)
+                seq = getattr(self, "_debug_seq", 0) + 1
+                self._debug_seq = seq
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                suffix = "_discarded" if discarded else ""
+                wav_name = f"seg_{ts}_{seq:04d}{suffix}.wav"
+                wav_path = dump_dir / wav_name
+                sf.write(str(wav_path), samples, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+                record = {
+                    "ts": ts,
+                    "seq": seq,
+                    "wav": wav_name,
+                    "duration_sec": round(duration_sec, 3),
+                    "gap_sec": gap_sec,
+                    "discarded": discarded,
+                    "raw_text": raw_text,
+                    "final_text": final_text,
+                    "latency_ms": latency_ms,
+                    "rtf": rtf,
+                }
+                with (dump_dir / "segments.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            logger.info(
+                "Debug dump: %s | dur=%.3fs | gap=%s | discarded=%s | text=%r",
+                wav_name,
+                duration_sec,
+                f"{gap_sec:.3f}s" if gap_sec is not None else "none",
+                discarded,
+                final_text if final_text is not None else raw_text,
+            )
+            return wav_path
+        except Exception as exc:
+            logger.warning("Debug dump failed: %s", exc)
+            return None
+
     def _drain_vad_segments(self) -> None:
+        min_samples = int(round(SAMPLE_RATE * MIN_SEGMENT_SEC))
+        last_end = getattr(self, "_last_vad_end_sample", None)
         while not self.vad.empty():
-            samples = np.array(self.vad.front.samples, dtype=np.float32)
+            front = self.vad.front
+            seg_start = getattr(front, "start", None)
+            samples = np.array(front.samples, dtype=np.float32)
             self.vad.pop()
-            if len(samples) >= int(SAMPLE_RATE * 0.2):
+            dur_sec = len(samples) / float(SAMPLE_RATE)
+            gap_sec: float | None = None
+            if seg_start is not None:
+                if last_end is not None and seg_start >= last_end:
+                    gap_sec = round((seg_start - last_end) / float(SAMPLE_RATE), 3)
+                last_end = seg_start + len(samples)
+                self._last_vad_end_sample = last_end
+            if len(samples) >= min_samples:
                 last_preview = self.previewer.last_text
                 self.previewer.reset()
                 self._in_speech = False
                 self._speech_preroll.clear()
-                evicted = self._enqueue_segment(samples)
+                seg = CapturedSegment(samples=samples, gap_sec=gap_sec, start_sample=seg_start)
+                evicted = self._enqueue_segment(seg)
                 self._pending_segments = max(0, self._pending_segments - evicted) + 1
                 busy_label = last_preview or ("Polishing..." if self.previewer.enabled else "Transcribing...")
                 self.hud.update(visible=True, state="polishing", text=busy_label)
+            else:
+                logger.debug("Discarded short VAD segment (%.3fs < %.3fs)", dur_sec, MIN_SEGMENT_SEC)
+                self._dump_debug_segment(samples, duration_sec=dur_sec, gap_sec=gap_sec, discarded=True)
 
     def _trigger_model_warmup(self, show_ready_toast: bool = False) -> None:
         """Hot-load the ASR model asynchronously so loading overlaps with speaking."""
@@ -1387,6 +1650,10 @@ class ContinuousDictationDaemon:
                 self._in_speech = False
                 self._speech_preroll.clear()
                 self._last_speech_ts = time.monotonic()
+                self._last_vad_end_sample = None
+                flush_ev = getattr(self, "_segment_flush_event", None)
+                if flush_ev is not None:
+                    flush_ev.clear()
                 self.previewer.set_active(True)
                 if self.warm_mic:
                     for frame in self.preroll:
@@ -1403,9 +1670,18 @@ class ContinuousDictationDaemon:
         if changed:
             logger.info("Dictation ON")
             self._trigger_model_warmup(show_ready_toast=False)
+            if (
+                self.warm_mic
+                and getattr(self, "_mic_reader_alive", False)
+                and not self._mic_ready_event.is_set()
+            ):
+                self.hud.update(visible=True, state="loading", text="", hint="Waking microphone...")
+                if not self._mic_ready_event.wait(timeout=1.5):
+                    logger.warning("Timed out waiting for PipeWire mic stream to deliver first audio frame")
             play_chime(self.chime_files, rising=True)
+            self._last_pasted_len = 0
             hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
-            self.hud.update(visible=True, state="listening", text="", hint=hint)
+            self.hud.update(visible=True, state="listening", text="", hint=hint, can_clear=False)
             if not self.hud.enabled:
                 notify("Dictation ON", hint)
 
@@ -1418,6 +1694,9 @@ class ContinuousDictationDaemon:
                 self._in_speech = False
                 self._speech_preroll.clear()
                 self._last_dictation_end = time.monotonic()
+                flush_ev = getattr(self, "_segment_flush_event", None)
+                if flush_ev is not None:
+                    flush_ev.set()
                 self.previewer.set_active(False)
                 if self.warm_mic:
                     if hasattr(self, "vad") and self.vad is not None:
@@ -1451,6 +1730,56 @@ class ContinuousDictationDaemon:
             self.stop_dictation()
         else:
             self.start_dictation()
+
+    def clear_last_segment(self) -> None:
+        """Delete the last pasted segment from the target app and keep listening cleanly."""
+        deleted = False
+        clip_lock = getattr(self, "_clip_lock", None)
+        if clip_lock is not None:
+            with clip_lock:
+                pasted_len = self._last_pasted_len
+                self._last_pasted_len = 0
+        else:
+            pasted_len = self._last_pasted_len
+            self._last_pasted_len = 0
+
+        if pasted_len > 0:
+            if self.kbd.available:
+                if pasted_len <= 120:
+                    self.kbd.send_key("backspace", repeat=pasted_len)
+                else:
+                    self.kbd.send_key("z", ctrl=True)
+                deleted = True
+            else:
+                logger.warning("Cannot clear last segment without /dev/uinput")
+
+        with self.state_lock:
+            still_active = self.active
+            if hasattr(self, "vad") and self.vad is not None:
+                self.vad.reset()
+            self._in_speech = False
+            self._speech_preroll.clear()
+            self._last_vad_end_sample = None
+            self._last_speech_ts = time.monotonic()
+
+        if deleted:
+            logger.info("HUD Clear pill: deleted last pasted segment")
+        if still_active:
+            self.hud.update(
+                visible=True,
+                state="listening",
+                text="",
+                hint="Cleared — speak again",
+                can_clear=False,
+            )
+        else:
+            self.hud.update(
+                visible=True,
+                state="command",
+                text="Cleared last segment",
+                auto_clear_sec=1.0,
+                can_clear=False,
+            )
 
     def _spawn_pw_record(self) -> subprocess.Popen | None:
         pw_record = shutil.which("pw-record")
@@ -1503,69 +1832,46 @@ class ContinuousDictationDaemon:
                 self._drain_vad_segments()
 
     def _warm_audio_reader_loop(self) -> None:
+        self._mic_reader_alive = True
         bytes_per_window = WINDOW_SIZE * 2
         if self.idle_mic_close_sec > 0:
             logger.info(
                 "Warm PipeWire mic stream in lazy idle-close mode (auto-close after %.0fs idle)",
                 self.idle_mic_close_sec,
             )
-        while not self.stop_event.is_set():
-            if self.idle_mic_close_sec > 0:
-                while not self.stop_event.is_set():
-                    with self.state_lock:
-                        if self.active:
-                            break
-                    self._mic_wake_event.wait(timeout=0.5)
-                    self._mic_wake_event.clear()
-                if self.stop_event.is_set():
-                    break
-
-            proc = self._spawn_pw_record()
-            if proc is None or proc.stdout is None:
-                time.sleep(2.0)
-                continue
-            fd = proc.stdout.fileno()
-            buf = bytearray()
-            logger.info("Warm low-latency PipeWire mic stream ready (%d ms pre-roll)", PREROLL_FRAMES * 32)
-            closed_for_idle = False
-            try:
-                while not self.stop_event.is_set():
-                    r, _, _ = select.select([fd], [], [], 0.1)
-                    if not r:
-                        with self.state_lock:
-                            if self.flush_requested:
-                                self.flush_requested = False
-                                self.vad.flush()
-                                self._drain_vad_segments()
-                            elif (
-                                not self.active
-                                and self.idle_mic_close_sec > 0
-                                and self._last_dictation_end > 0
-                                and (time.monotonic() - self._last_dictation_end) >= self.idle_mic_close_sec
-                            ):
-                                self.preroll.clear()
-                                self._mic_wake_event.clear()
-                                closed_for_idle = True
-                                break
-                        continue
-                    chunk = os.read(fd, 4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    while len(buf) >= bytes_per_window:
-                        raw = bytes(buf[:bytes_per_window])
-                        del buf[:bytes_per_window]
-                        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        try:
+            while not self.stop_event.is_set():
+                self._mic_ready_event.clear()
+                if self.idle_mic_close_sec > 0:
+                    while not self.stop_event.is_set():
                         with self.state_lock:
                             if self.active:
-                                self._feed_active_frame(samples)
-                            else:
+                                break
+                        self._mic_wake_event.wait(timeout=0.5)
+                        self._mic_wake_event.clear()
+                    if self.stop_event.is_set():
+                        break
+
+                proc = self._spawn_pw_record()
+                if proc is None or proc.stdout is None:
+                    time.sleep(2.0)
+                    continue
+                fd = proc.stdout.fileno()
+                buf = bytearray()
+                logger.info("Warm low-latency PipeWire mic stream ready (%d ms pre-roll)", PREROLL_FRAMES * 32)
+                closed_for_idle = False
+                try:
+                    while not self.stop_event.is_set():
+                        r, _, _ = select.select([fd], [], [], 0.1)
+                        if not r:
+                            with self.state_lock:
                                 if self.flush_requested:
                                     self.flush_requested = False
                                     self.vad.flush()
                                     self._drain_vad_segments()
                                 elif (
-                                    self.idle_mic_close_sec > 0
+                                    not self.active
+                                    and self.idle_mic_close_sec > 0
                                     and self._last_dictation_end > 0
                                     and (time.monotonic() - self._last_dictation_end) >= self.idle_mic_close_sec
                                 ):
@@ -1573,19 +1879,51 @@ class ContinuousDictationDaemon:
                                     self._mic_wake_event.clear()
                                     closed_for_idle = True
                                     break
-                                self.preroll.append(samples)
-                    if closed_for_idle:
-                        break
-            finally:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    proc.kill()
-            if closed_for_idle:
-                logger.info("Closed idle PipeWire mic stream (Bluetooth A2DP & power saved)")
-            elif not self.stop_event.is_set():
-                time.sleep(1.0)
+                            continue
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        if not self._mic_ready_event.is_set():
+                            self._mic_ready_event.set()
+                        buf.extend(chunk)
+                        while len(buf) >= bytes_per_window:
+                            raw = bytes(buf[:bytes_per_window])
+                            del buf[:bytes_per_window]
+                            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                            with self.state_lock:
+                                if self.active:
+                                    self._feed_active_frame(samples)
+                                else:
+                                    if self.flush_requested:
+                                        self.flush_requested = False
+                                        self.vad.flush()
+                                        self._drain_vad_segments()
+                                    elif (
+                                        self.idle_mic_close_sec > 0
+                                        and self._last_dictation_end > 0
+                                        and (time.monotonic() - self._last_dictation_end) >= self.idle_mic_close_sec
+                                    ):
+                                        self.preroll.clear()
+                                        self._mic_wake_event.clear()
+                                        closed_for_idle = True
+                                        break
+                                    self.preroll.append(samples)
+                        if closed_for_idle:
+                            break
+                finally:
+                    self._mic_ready_event.clear()
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        proc.kill()
+                if closed_for_idle:
+                    logger.info("Closed idle PipeWire mic stream (Bluetooth A2DP & power saved)")
+                elif not self.stop_event.is_set():
+                    time.sleep(1.0)
+        finally:
+            self._mic_reader_alive = False
+            self._mic_ready_event.clear()
 
     def _restore_clipboard_later(self) -> None:
         with self._clip_lock:
@@ -1670,6 +2008,7 @@ class ContinuousDictationDaemon:
                 state="command",
                 text=summary,
                 auto_clear_sec=0.0 if still_active else 1.2,
+                can_clear=getattr(self, "_last_pasted_len", 0) > 0,
             )
 
     def _paste_text(self, text: str) -> None:
@@ -1708,20 +2047,97 @@ class ContinuousDictationDaemon:
                     self._restore_timer = timer
                     timer.start()
 
-    def _transcribe_worker(self) -> None:
-        while not self.stop_event.is_set():
+    def _coalesce_segments(
+        self, first: CapturedSegment
+    ) -> tuple[CapturedSegment, CapturedSegment | np.ndarray | None, bool]:
+        """Optionally merge back-to-back short-gap segments before ASR.
+
+        Returns (segment_to_transcribe, deferred_next_item, saw_shutdown_sentinel).
+        """
+        if not STITCH_SEGMENTS:
+            return first, None, False
+        seg = first
+        flush_ev = getattr(self, "_segment_flush_event", None)
+        while (len(seg.samples) / float(SAMPLE_RATE)) < STITCH_MAX_DURATION_SEC:
+            nxt_item: CapturedSegment | np.ndarray | None = None
+            got_next = False
             try:
-                samples = self.segment_queue.get(timeout=0.25)
+                nxt_item = self.segment_queue.get_nowait()
+                got_next = True
             except queue.Empty:
-                continue
-            if samples is None:
+                if STITCH_MERGE_WAIT_SEC > 0 and not self.stop_event.is_set():
+                    deadline = time.monotonic() + STITCH_MERGE_WAIT_SEC
+                    while not self.stop_event.is_set():
+                        with self.state_lock:
+                            still_active = self.active
+                        if not still_active or (flush_ev is not None and flush_ev.is_set()):
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            nxt_item = self.segment_queue.get(timeout=min(0.05, remaining))
+                            got_next = True
+                            break
+                        except queue.Empty:
+                            continue
+            if not got_next:
+                return seg, None, False
+            if nxt_item is None:
+                return seg, None, True
+            nxt_seg = nxt_item if isinstance(nxt_item, CapturedSegment) else CapturedSegment(samples=nxt_item)
+            merged = merge_audio_segments(
+                seg,
+                nxt_seg,
+                max_gap_sec=STITCH_MAX_GAP_SEC,
+                max_duration_sec=STITCH_MAX_DURATION_SEC,
+            )
+            if merged is None:
+                return seg, nxt_item, False
+            seg = merged
+            with self.state_lock:
+                self._pending_segments = max(1, self._pending_segments - 1)
+        return seg, None, False
+
+    def _transcribe_worker(self) -> None:
+        deferred_item: CapturedSegment | np.ndarray | None = None
+        shutdown_after = False
+        while not self.stop_event.is_set():
+            if deferred_item is not None:
+                item: CapturedSegment | np.ndarray | None = deferred_item
+                deferred_item = None
+            elif shutdown_after:
                 break
-            pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            else:
+                try:
+                    item = self.segment_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+            if item is None:
+                break
+            seg = item if isinstance(item, CapturedSegment) else CapturedSegment(samples=item)
+            seg, deferred_item, saw_sentinel = self._coalesce_segments(seg)
+            if saw_sentinel:
+                shutdown_after = True
+            samples = seg.samples
+            dur_sec = len(samples) / float(SAMPLE_RATE)
+            if SEGMENT_PAD_MS > 0:
+                pad_len = int(round(SAMPLE_RATE * (SEGMENT_PAD_MS / 1000.0)))
+                pad = np.zeros(pad_len, dtype=np.float32)
+                asr_samples = np.concatenate([pad, samples, pad])
+            else:
+                asr_samples = samples
+            pcm16 = (np.clip(asr_samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            post_kwargs: dict[str, object] = {
+                "content": pcm16,
+                "headers": {"Content-Type": "application/octet-stream"},
+            }
+            if ASR_LANGUAGE:
+                post_kwargs["params"] = {"language": ASR_LANGUAGE}
             try:
                 resp = self.http.post(
                     f"{self.server_url}/v1/audio/transcriptions/pcm16",
-                    content=pcm16,
-                    headers={"Content-Type": "application/octet-stream"},
+                    **post_kwargs,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -1732,6 +2148,15 @@ class ContinuousDictationDaemon:
                         if not actions and self.zh_converter is not None:
                             actions = voice_commands.parse_voice_commands(convert_chinese(raw_text, self.zh_converter))
                         if actions:
+                            self._dump_debug_segment(
+                                samples,
+                                duration_sec=dur_sec,
+                                gap_sec=seg.gap_sec,
+                                raw_text=raw_text,
+                                final_text=f"<command:{raw_text}>",
+                                latency_ms=data.get("latency_ms"),
+                                rtf=data.get("rtf"),
+                            )
                             with self.state_lock:
                                 self._pending_segments = max(0, self._pending_segments - 1)
                                 self._last_speech_ts = time.monotonic()
@@ -1741,6 +2166,15 @@ class ContinuousDictationDaemon:
                     else:
                         text = convert_chinese(raw_text, self.zh_converter)
 
+                    self._dump_debug_segment(
+                        samples,
+                        duration_sec=dur_sec,
+                        gap_sec=seg.gap_sec,
+                        raw_text=raw_text,
+                        final_text=text,
+                        latency_ms=data.get("latency_ms"),
+                        rtf=data.get("rtf"),
+                    )
                     logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
                     self._paste_text(text)
                     with self.state_lock:
@@ -1749,11 +2183,27 @@ class ContinuousDictationDaemon:
                         still_active = self.active
                         in_speech = self._in_speech
                     if not in_speech:
+                        can_clear = getattr(self, "_last_pasted_len", 0) > 0
                         if still_active:
-                            self.hud.update(visible=True, state="committed", text=text)
+                            self.hud.update(visible=True, state="committed", text=text, can_clear=can_clear)
                         else:
-                            self.hud.update(visible=True, state="committed", text=text, auto_clear_sec=1.2)
+                            self.hud.update(
+                                visible=True,
+                                state="committed",
+                                text=text,
+                                auto_clear_sec=HUD_COMMIT_HOLD_SEC if can_clear else 1.2,
+                                can_clear=can_clear,
+                            )
                 else:
+                    self._dump_debug_segment(
+                        samples,
+                        duration_sec=dur_sec,
+                        gap_sec=seg.gap_sec,
+                        raw_text="",
+                        final_text="",
+                        latency_ms=data.get("latency_ms"),
+                        rtf=data.get("rtf"),
+                    )
                     with self.state_lock:
                         self._pending_segments = max(0, self._pending_segments - 1)
                         still_active = self.active
@@ -1915,6 +2365,8 @@ class ContinuousDictationDaemon:
                     self.stop_dictation()
                 elif cmd == "preload":
                     self._trigger_model_warmup(show_ready_toast=True)
+                elif cmd == "clear_last":
+                    self.clear_last_segment()
                 elif cmd == "quit":
                     self.stop_event.set()
         finally:
@@ -2006,22 +2458,53 @@ def test_vad_wav(wav_path: Path, server_url: str, vad_model: Path) -> None:
         vad.accept_waveform(chunk)
     vad.flush()
 
-    segments = []
+    segments: list[CapturedSegment] = []
+    discarded = 0
+    min_samples = int(round(SAMPLE_RATE * MIN_SEGMENT_SEC))
+    last_end: int | None = None
     while not vad.empty():
-        segments.append(np.array(vad.front.samples, dtype=np.float32))
+        front = vad.front
+        seg_start = getattr(front, "start", None)
+        seg_samples = np.array(front.samples, dtype=np.float32)
         vad.pop()
-    print(f"Silero VAD detected {len(segments)} speech segment(s) in {wav_path.name}")
+        gap_sec: float | None = None
+        if seg_start is not None:
+            if last_end is not None and seg_start >= last_end:
+                gap_sec = round((seg_start - last_end) / float(SAMPLE_RATE), 3)
+            last_end = seg_start + len(seg_samples)
+        if len(seg_samples) < min_samples:
+            discarded += 1
+            continue
+        segments.append(CapturedSegment(samples=seg_samples, gap_sec=gap_sec, start_sample=seg_start))
+    print(
+        f"Silero VAD detected {len(segments)} speech segment(s) in {wav_path.name}"
+        + (f" ({discarded} discarded < {MIN_SEGMENT_SEC:.2f}s)" if discarded else "")
+    )
+    transcripts: list[tuple[str, float | None]] = []
     for idx, seg in enumerate(segments, 1):
         buf = io.BytesIO()
-        sf.write(buf, seg, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        sf.write(buf, seg.samples, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        form_data = {"language": ASR_LANGUAGE} if ASR_LANGUAGE else None
         r = httpx.post(
             f"{server_url.rstrip('/')}/v1/audio/transcriptions",
             files={"file": (f"seg{idx}.wav", buf.getvalue(), "audio/wav")},
+            data=form_data,
             timeout=60.0,
         )
         r.raise_for_status()
         d = r.json()
-        print(f"  Segment {idx} ({d['audio_seconds']}s -> {d['latency_ms']}ms, RTF {d['rtf']}): {d['text']!r}")
+        gap_label = f", gap={seg.gap_sec:.3f}s" if seg.gap_sec is not None else ""
+        print(
+            f"  Segment {idx} ({d['audio_seconds']}s{gap_label} -> {d['latency_ms']}ms, RTF {d['rtf']}): {d['text']!r}"
+        )
+        transcripts.append((d["text"], seg.gap_sec))
+    if STITCH_PUNCTUATION and len(transcripts) > 1:
+        stitched = join_stitched_transcripts(
+            transcripts,
+            sentence_pause_sec=STITCH_SENTENCE_PAUSE_SEC,
+            lowercase_continuation=STITCH_LOWERCASE_CONTINUATION,
+        )
+        print(f"Stitched transcript: {stitched!r}")
 
 
 def main() -> None:

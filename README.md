@@ -7,11 +7,11 @@
 - **Zero-Idle-Footprint Architecture (~91–120 MB idle RAM, 0% GPU, 0% idle mic, 0 SSD writes):**
   - **Lazy load + idle & game-aware auto-unload:** `Qwen3-ASR-0.6B` INT8 stays unloaded while idle (default auto-unload after 90 seconds of inactivity, or within 5 seconds when a Steam/Proton/Wine game launches, calling glibc `malloc_trim(0)` to return ~1.1 GB back to Linux).
   - **Instant hot-load on button press:** Pressing your dictation trigger button (default `L4`, or an optional dedicated `preload_button`) immediately hot-loads the ASR model in the background while you speak, so loading overlaps with your first sentence.
-  - **Bluetooth-friendly idle mic auto-close:** Keeps the PipeWire mic warm with a 320 ms pre-roll across back-to-back sentences, then automatically closes `pw-record` after 45s idle so Bluetooth headsets drop back to high-quality A2DP stereo automatically.
-  - **Lazy Wayland HUD with live VAD feedback:** The zero-polling native Wayland `LayerShell` status pill (`wayland_hud.py`, ~29 MB RSS, 0% GPU, with automatic `qml6` fallback) pulses live when your voice is heard (`VOICE`), switches to `ASR` while transcribing and `ERR` on failures, and closes cleanly after 60s idle (0 MB RAM / 0% CPU).
+  - **Bluetooth-friendly idle mic auto-close & cold-mic sync:** Keeps the PipeWire mic warm with a 480 ms pre-roll across back-to-back sentences, then automatically closes `pw-record` after 45s idle so Bluetooth headsets drop back to high-quality A2DP stereo. When waking from idle, the HUD shows `"Waking microphone..."` and waits (up to 1.5s) for PipeWire's first audio frame before playing the rising chime so opening words aren't lost.
+  - **Interactive, multi-line Wayland HUD with live VAD feedback:** The zero-polling native Wayland `LayerShell` status pill (`wayland_hud.py`, ~29 MB RSS, 0% GPU, with automatic `qml6` fallback) wraps text up to 4 lines, pulses live when your voice is heard (`VOICE`), switches to `ASR` while transcribing and `ERR` on failures, shows a smart **`✕ Clear`** pill after pasting (mouse/trackpad/touchscreen, zero focus steal, deletes the last pasted segment and keeps listening, held for 4.0s by default), and closes cleanly after 60s idle (0 MB RAM / 0% CPU).
   - **Auto-pause on prolonged silence:** In `toggle` mode, automatically pauses dictation after 60s of silence so an accidentally left-on mic never wastes RAM or pastes background chatter.
-- **Local Bilingual ASR (`Qwen3-ASR-0.6B` INT8 via `sherpa-onnx`):** Runs on CPU/AVX2 (~0.40 RTF on Steam Deck), supporting English, Mandarin Chinese, custom `hotwords`, and mixed code-switching while keeping the GPU 100% free for games or local LLMs.
-- **Continuous Silero VAD + Auto-Paste:** Chunks speech on natural pauses (`~0.52s`) and pastes clean UTF-8 text into any focused Wayland/X11 window via `wl-clipboard`, KDE Klipper D-Bus, or `xclip`/`xsel` + pure-Python `/dev/uinput` `Ctrl+V`.
+- **Local Bilingual ASR (`Qwen3-ASR-0.6B` INT8 via `sherpa-onnx`):** Runs on CPU/AVX2 (~0.40–0.45 RTF on Steam Deck, with `malloc_trim(0)` only on unload rather than per-request), supporting English, Mandarin Chinese, optional `language` pinning, custom `hotwords`, and mixed code-switching while keeping the GPU 100% free for games or local LLMs.
+- **Continuous Silero VAD, Segment Coalescing & Auto-Paste:** Chunks speech on natural pauses (`~0.70s` default), pads each chunk with 160 ms leading/trailing silence for clean onset recognition, merges short-gap consecutive chunks before ASR (up to 12s) to prevent stray mid-sentence periods, and pastes clean UTF-8 text into any focused Wayland/X11 window via `wl-clipboard`, KDE Klipper D-Bus, or `xclip`/`xsel` + pure-Python `/dev/uinput` `Ctrl+V`.
 - **Direct Steam Deck Hardware Trigger:** Reads Valve HID VID:PID `28DE:1205` (`input2`) directly for `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, `DPAD_UP`, `DPAD_RIGHT`, `DPAD_LEFT`, `DPAD_DOWN`, or runs in `--button none` + `SIGUSR1` / KDE Global Shortcut mode on any Linux desktop.
 
 ## Measured Steam Deck OLED Footprint
@@ -59,22 +59,36 @@ lazy_load = true              # true = don't load Qwen3-ASR until first trigger 
 idle_unload_seconds = 90      # auto-unload ASR after N idle seconds (0 = keep resident forever)
 game_auto_unload = true       # auto-unload ASR shortly after a Steam/Proton/Wine game launches
 game_unload_grace_seconds = 5 # idle grace seconds before game auto-unload triggers
-num_threads = 4               # CPU threads for ONNX Runtime
+num_threads = 4               # CPU threads for ONNX Runtime (4 is optimal on Steam Deck)
 hotwords = ""                 # optional comma-separated biasing words (e.g. "Steam Deck,Vulkan,GitHub")
+language = ""                 # optional default Qwen3-ASR language hint (e.g. "English", "" = auto)
 
 [dictation]
 button = "L4"                 # L4, L5, R4, R5, L1, R1, DPAD_UP/DOWN/LEFT/RIGHT, or "NONE" (hotkey-only); auto hot-loads ASR
 preload_button = "NONE"       # optional dedicated button to hot-load ASR without starting mic
 mode = "toggle"               # "toggle" (continuous dictation) or "hold" (push-to-talk)
 live_preview = false          # opt-in Stage-1 streaming preview (uses ~400 MB extra RAM)
-hud = true                    # zero-polling Wayland LayerShell status pill (with qml6 fallback)
+hud = true                    # zero-polling multi-line Wayland LayerShell status pill (with qml6 fallback)
 hud_idle_close_seconds = 60   # close HUD overlay after N idle seconds (0 = keep resident)
+hud_commit_hold_seconds = 4.0 # seconds to keep the HUD + Clear pill visible after stopping dictation
 warm_mic = true               # keep PipeWire mic warm between back-to-back phrases
 idle_mic_close_seconds = 45   # close idle PipeWire mic after N seconds (0 = always warm; 45s restores BT A2DP)
 auto_stop_silence_seconds = 60 # auto-pause toggle mode after N seconds of silence (0 = disabled)
-min_silence = 0.52            # pause duration (seconds) before transcribing a phrase
-min_speech = 0.25             # minimum speech duration (seconds)
-vad_threshold = 0.50          # Silero VAD sensitivity (0.0 - 1.0)
+min_silence = 0.70            # pause duration (seconds) before VAD cuts a speech segment
+min_speech = 0.15             # minimum speech duration (seconds) to trigger VAD
+vad_threshold = 0.45          # Silero VAD sensitivity (0.0 - 1.0)
+min_segment_sec = 0.10        # discard VAD segments shorter than N seconds
+preroll_frames = 15           # warm mic pre-roll frames (15 * 32 ms = 480 ms)
+segment_pad_ms = 160          # leading & trailing silence padding (ms) added before ASR
+language = ""                 # optional per-request language hint sent to voice_server ("" = auto)
+stitch_segments = true        # merge consecutive short-gap audio segments before ASR (live dictation)
+stitch_merge_wait_seconds = 0.35 # brief wait after VAD cut to coalesce quick continuations (flushes on stop)
+stitch_max_gap_seconds = 1.20 # max audio gap (seconds) eligible for pre-ASR segment merging
+stitch_max_duration_seconds = 12.0 # max merged audio length (seconds)
+stitch_punctuation = true     # pause-based punctuation stitching in --test-vad / batch transcript joins
+stitch_sentence_pause_seconds = 1.50 # pause threshold (seconds) separating sentences in batch stitching
+stitch_lowercase_continuation = true # lowercase Latin continuation after stripped mid-sentence period
+debug_dump_dir = ""           # opt-in directory to save VAD WAVs + segments.jsonl ("" = off)
 restore_clipboard = true      # restore plain-text clipboard after pasting
 paste_with_shift = false      # set true to send Ctrl+Shift+V (e.g. terminals)
 chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", "s2twp", "s2hk", "t2s"
@@ -90,16 +104,32 @@ chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", 
 | `VOICE_GAME_AUTO_UNLOAD` | `1` | `1` automatically unloads ASR when a Steam/Proton/Wine game is detected running |
 | `VOICE_GAME_UNLOAD_GRACE_SECONDS` | `5` | Idle grace seconds before game auto-unload triggers |
 | `VOICE_HOTWORDS` | `""` | Optional comma-separated hotwords to boost recognition of technical terms |
+| `VOICE_LANGUAGE` | `""` | Optional default Qwen3-ASR language hint (`stream.set_option("language", ...)`) |
 | `VOICE_MAX_UPLOAD_MB` | `25` | Maximum audio upload size per request |
 | `DICTATION_BUTTON` | `L4` | `L4`, `L5`, `R4`, `R5`, `L1`, `R1`, `DPAD_UP`, `DPAD_RIGHT`, `DPAD_LEFT`, `DPAD_DOWN`, or `NONE` |
 | `DICTATION_PRELOAD_BUTTON` | `NONE` | Optional dedicated button to hot-load ASR without starting recording |
 | `DICTATION_MODE` | `toggle` | `toggle` (press to start/stop) or `hold` (push-to-talk) |
 | `DICTATION_LIVE_PREVIEW` | `0` | `0` disables Stage-1 streaming preview to save ~400 MB RAM; `1` enables it |
 | `DICTATION_HUD_IDLE_CLOSE` | `60` | Seconds after hiding before closing the HUD overlay to reclaim RAM (`0` keeps open) |
-| `DICTATION_WARM_MIC` | `1` | `1` keeps low-latency 320 ms pre-roll warm; `0` opens mic strictly on demand |
+| `DICTATION_HUD_COMMIT_HOLD` | `4.0` | Seconds to keep the HUD + `✕ Clear` pill visible after stopping dictation |
+| `DICTATION_WARM_MIC` | `1` | `1` keeps low-latency 480 ms pre-roll warm; `0` opens mic strictly on demand |
 | `DICTATION_IDLE_MIC_CLOSE` | `45` | Seconds of idle before closing warm `pw-record` stream (`0` keeps always open) |
 | `DICTATION_AUTO_STOP_SILENCE` | `60` | Seconds of silence before auto-pausing `toggle` mode (`0` disables) |
-| `DICTATION_MIN_SILENCE` | `0.52` | Seconds of silence before flushing a continuous dictation phrase |
+| `DICTATION_MIN_SILENCE` | `0.70` | Seconds of silence before VAD cuts a speech segment |
+| `DICTATION_MIN_SPEECH` | `0.15` | Minimum speech duration (seconds) to trigger VAD |
+| `DICTATION_VAD_THRESHOLD` | `0.45` | Silero VAD probability threshold (`0.0`–`1.0`) |
+| `DICTATION_MIN_SEGMENT_SEC` | `0.10` | Minimum VAD segment length (seconds); shorter clips are discarded |
+| `DICTATION_PREROLL_FRAMES` | `15` | Warm mic pre-roll frames (`15 × 32 ms = 480 ms`) |
+| `DICTATION_SEGMENT_PAD_MS` | `160` | Leading and trailing silence padding (ms) added before ASR |
+| `DICTATION_LANGUAGE` | `""` | Optional per-request language hint passed to `voice_server` |
+| `DICTATION_STITCH_SEGMENTS` | `1` | `1` merges short-gap audio chunks before ASR in live dictation |
+| `DICTATION_STITCH_MERGE_WAIT` | `0.35` | Extra seconds to wait after VAD cut to coalesce quick continuations (`0` = no wait) |
+| `DICTATION_STITCH_MAX_GAP` | `1.20` | Max gap (seconds) between segments eligible for pre-ASR merging |
+| `DICTATION_STITCH_MAX_DURATION` | `12.0` | Max combined duration (seconds) for merged audio segments |
+| `DICTATION_STITCH_PUNCTUATION` | `1` | `1` enables pause-based punctuation stitching in `--test-vad` / batch joins |
+| `DICTATION_STITCH_SENTENCE_PAUSE` | `1.50` | Pause threshold (seconds) for sentence boundaries in batch stitching |
+| `DICTATION_STITCH_LOWERCASE` | `1` | `1` lowercases Latin continuations after stripped mid-sentence periods |
+| `DICTATION_DEBUG_DUMP_DIR` | `""` | Opt-in directory to dump VAD WAV clips + `segments.jsonl` (off by default) |
 | `DICTATION_VOICE_COMMANDS` | `1` | `1` enables bilingual voice commands and spoken punctuation |
 | `DICTATION_CHINESE_VARIANT` | `none` | Optional OpenCC Chinese script profile: `none` (default, raw model output), `s2t`, `s2tw`, `s2twp`, `s2hk`, or `t2s` |
 | `DICTATION_PASTE_SHIFT` | `0` | `1` sends `Ctrl+Shift+V` instead of `Ctrl+V` |
@@ -111,11 +141,11 @@ chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", 
 - **Spoken Punctuation (inline or standalone):** `new line` / `换行`/`換行`, `new paragraph` / `新段落`, `comma` / `逗号`/`逗號`, `period` / `句号`/`句號`, `question mark` / `问号`/`問號`, `exclamation mark` / `感叹号`/`驚嘆號`, `colon` / `冒号`/`冒號`, `semicolon` / `分号`/`分號`, `ellipsis` / `省略号`/`刪節號`, `open/close quote` / `左/右引号`/`左/右引號`, `open/close parenthesis` / `左/右括号`/`左/右括號`, `左/右书名号`/`左/右書名號`.
 
 ## HTTP API (`http://127.0.0.1:8765`)
-- `GET /health` — Model load state (`asr_loaded`, `asr_loading`), idle & game auto-unload settings, thread count, current & peak RSS MB
+- `GET /health` — Model load state (`asr_loaded`, `asr_loading`), idle & game auto-unload settings, thread count, default `language`, current & peak RSS MB
 - `POST /v1/models/load` — Hot-load `Qwen3-ASR-0.6B` into RAM (idempotent; refreshes idle timer)
 - `POST /v1/models/unload` — Unload ASR model and reclaim OS RAM immediately
-- `POST /v1/audio/transcriptions` — OpenAI Whisper-compatible multipart upload (`json` or `text`; auto-loads if unloaded)
-- `POST /v1/audio/transcriptions/pcm16` — Low-overhead raw 16 kHz mono signed 16-bit PCM body (auto-loads if unloaded)
+- `POST /v1/audio/transcriptions` — OpenAI Whisper-compatible multipart upload (`json` or `text`, optional `language` form field; auto-loads if unloaded)
+- `POST /v1/audio/transcriptions/pcm16` — Low-overhead raw 16 kHz mono signed 16-bit PCM body (optional `?language=...` query parameter; auto-loads if unloaded)
 
 ## CLI & Diagnostics
 ```bash
@@ -132,6 +162,9 @@ chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", 
 
 # Monitor live Steam Deck buttons for 10 seconds
 .venv/bin/deckvox-daemon --test-buttons 10
+
+# Test Silero VAD + ASR + pause-based stitching on a 16 kHz WAV clip
+.venv/bin/deckvox-daemon --test-vad clip.wav
 
 # Toggle dictation via shell script or KDE Global Shortcut
 bash scripts/dictate-toggle.sh

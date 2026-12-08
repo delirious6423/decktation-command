@@ -8,8 +8,8 @@ Window {
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
 
-    width: Math.min(920, Math.max(300, contentRow.implicitWidth + 44))
-    height: Math.max(54, contentRow.implicitHeight + 24)
+    width: Math.min(960, Math.max(300, contentRow.implicitWidth + 44))
+    height: Math.max(54, Math.min(220, contentRow.implicitHeight + 28))
 
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
     LayerShell.Window.anchors: LayerShell.Window.AnchorBottom
@@ -24,6 +24,7 @@ Window {
     property string hudState: "idle"      // idle | loading | listening | speaking | polishing | committed | command | error
     property string hudText: ""
     property string hudHint: ""
+    property bool hudCanClear: false
     property string lastRawJson: ""
     property string stateFileUrl: Qt.application.arguments.length > 1
         ? ("file://" + Qt.application.arguments[Qt.application.arguments.length - 1])
@@ -69,6 +70,7 @@ Window {
                         root.hudState = data.state || "idle"
                         root.hudText = data.text || ""
                         root.hudHint = data.hint || ""
+                        root.hudCanClear = !!data.can_clear
                     } catch (e) {
                         // Ignore transient read error
                     }
@@ -156,9 +158,41 @@ Window {
                 font.pixelSize: 16
                 font.italic: root.hudState === "listening" && root.hudText.length > 0
                 font.weight: root.hudState === "committed" ? Font.DemiBold : Font.Medium
-                // Single-line ElideLeft guarantees the newest spoken tail is always visible
-                elide: Text.ElideLeft
-                maximumLineCount: 1
+                // Multi-line wrapped up to 4 lines so longer dictated segments remain readable
+                wrapMode: Text.Wrap
+                elide: Text.ElideRight
+                maximumLineCount: 4
+            }
+
+            Rectangle {
+                visible: root.hudCanClear
+                Layout.alignment: Qt.AlignVCenter
+                radius: height / 2
+                color: clearArea.containsMouse ? Qt.rgba(0.97, 0.44, 0.44, 0.30) : Qt.rgba(0.97, 0.44, 0.44, 0.16)
+                border.width: 1
+                border.color: Qt.rgba(0.97, 0.44, 0.44, 0.55)
+                implicitWidth: clearLabel.implicitWidth + 18
+                implicitHeight: Math.max(26, clearLabel.implicitHeight + 10)
+
+                Text {
+                    id: clearLabel
+                    anchors.centerIn: parent
+                    text: "✕ Clear"
+                    color: "#FECACA"
+                    font.pixelSize: 11
+                    font.bold: true
+                }
+
+                MouseArea {
+                    id: clearArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        root.hudCanClear = false
+                        console.log("DECKVOX_ACTION:clear_last")
+                    }
+                }
             }
         }
     }

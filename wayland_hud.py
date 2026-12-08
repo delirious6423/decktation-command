@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Ultra-lightweight, zero-polling Wayland LayerShell HUD for Deckvox.
 
-Speaks the Wayland wire protocol (wl_compositor, wl_shm, zwlr_layer_shell_v1)
-directly over the compositor Unix socket and renders via system libcairo +
-libpangocairo (ctypes). Zero compilation, zero external Python dependencies,
-zero GPU/Mesa overhead, zero SSD cache writes, and ~25 MB RSS (vs ~166 MB for
-OpenGL qml6).
+Speaks the Wayland wire protocol (wl_compositor, wl_shm, wl_seat, zwlr_layer_shell_v1)
+directly over the compositor Unix socket and renders multi-line wrapped pills via system
+libcairo + libpangocairo (ctypes). Zero compilation, zero external Python dependencies,
+zero GPU/Mesa overhead, zero SSD cache writes, and ~25 MB RSS (vs ~166 MB for OpenGL qml6).
 
 IPC protocol:
   Reads newline-delimited JSON objects from stdin:
-    {"visible": true, "state": "listening", "text": "", "hint": "Listening..."}
+    {"visible": true, "state": "committed", "text": "Hello", "hint": "", "can_clear": true}
+  Writes newline-delimited action events to stdout when interactive pills are clicked/tapped:
+    {"action": "clear_last"}
   Exits cleanly on stdin EOF or SIGTERM/SIGINT.
 """
 
@@ -34,6 +35,10 @@ WL_SHM_FORMAT_ARGB8888 = 0
 ZWLR_LAYER_OVERLAY = 3
 ZWLR_ANCHOR_BOTTOM = 2
 ZWLR_KB_NONE = 0
+WL_SEAT_CAP_POINTER = 1
+WL_SEAT_CAP_TOUCH = 4
+BTN_LEFT = 0x110
+CLEAR_LABEL = "✕ Clear"
 
 # Cairo / Pango constants
 CAIRO_FORMAT_ARGB32 = 0
@@ -41,6 +46,9 @@ CAIRO_OPERATOR_CLEAR = 0
 CAIRO_OPERATOR_OVER = 2
 PANGO_SCALE = 1024
 PANGO_ELLIPSIZE_START = 1
+PANGO_WRAP_WORD_CHAR = 2
+HUD_MAX_TEXT_WIDTH = 740
+HUD_MAX_TEXT_LINES = 4
 
 PULSING_STATES = frozenset({"loading", "listening", "speaking", "polishing"})
 
@@ -117,6 +125,8 @@ class _CairoPango:
         self.pango.pango_layout_set_font_description.argtypes = [c_vp, c_vp]
         self.pango.pango_layout_set_text.argtypes = [c_vp, ctypes.c_char_p, c_i]
         self.pango.pango_layout_set_width.argtypes = [c_vp, c_i]
+        self.pango.pango_layout_set_height.argtypes = [c_vp, c_i]
+        self.pango.pango_layout_set_wrap.argtypes = [c_vp, c_i]
         self.pango.pango_layout_set_ellipsize.argtypes = [c_vp, c_i]
         self.pango.pango_layout_get_pixel_size.argtypes = [c_vp, ctypes.POINTER(c_i), ctypes.POINTER(c_i)]
 
@@ -143,7 +153,17 @@ class _CairoPango:
         self.cairo.cairo_arc(cr, x + r, y + r, r, math.pi, 1.5 * math.pi)
         self.cairo.cairo_close_path(cr)
 
-    def measure_pill(self, state: str, text: str, hint: str) -> tuple[int, int]:
+    def _measure_clear_btn(self, cr: int) -> tuple[int, int]:
+        c_layout = self.pc.pango_cairo_create_layout(cr)
+        self.pango.pango_layout_set_font_description(c_layout, self.font_badge)
+        c_bytes = CLEAR_LABEL.encode("utf-8")
+        self.pango.pango_layout_set_text(c_layout, c_bytes, len(c_bytes))
+        cw, ch = ctypes.c_int(), ctypes.c_int()
+        self.pango.pango_layout_get_pixel_size(c_layout, ctypes.byref(cw), ctypes.byref(ch))
+        self.gobj.g_object_unref(c_layout)
+        return int(cw.value + 18), max(26, int(ch.value + 10))
+
+    def measure_pill(self, state: str, text: str, hint: str, can_clear: bool = False) -> tuple[int, int]:
         """Compute desired (width, height) in logical pixels for the current HUD state."""
         dummy = bytearray(16)
         surf = self.cairo.cairo_image_surface_create_for_data(
@@ -160,6 +180,16 @@ class _CairoPango:
             self.pango.pango_layout_get_pixel_size(b_layout, ctypes.byref(bw), ctypes.byref(bh))
             self.gobj.g_object_unref(b_layout)
 
+            clear_extra = 0
+            clear_h = 0
+            if can_clear:
+                cw, clear_h = self._measure_clear_btn(cr)
+                clear_extra = 12 + cw
+
+            badge_w = bw.value + 14
+            max_text_w = min(HUD_MAX_TEXT_WIDTH, 960 - (22 + 11 + 12 + badge_w + 12 + clear_extra + 22))
+            max_text_w = max(160, max_text_w)
+
             display_text = text if text else (hint if hint else "Listening...")
             t_layout = self.pc.pango_cairo_create_layout(cr)
             font = (
@@ -168,17 +198,20 @@ class _CairoPango:
                 else (self.font_text_bold if state == "committed" else self.font_text)
             )
             self.pango.pango_layout_set_font_description(t_layout, font)
+            self.pango.pango_layout_set_width(t_layout, int(max_text_w * PANGO_SCALE))
+            self.pango.pango_layout_set_wrap(t_layout, PANGO_WRAP_WORD_CHAR)
+            self.pango.pango_layout_set_height(t_layout, -HUD_MAX_TEXT_LINES)
+            self.pango.pango_layout_set_ellipsize(t_layout, PANGO_ELLIPSIZE_START)
             t_bytes = display_text.encode("utf-8")
             self.pango.pango_layout_set_text(t_layout, t_bytes, len(t_bytes))
             tw, th = ctypes.c_int(), ctypes.c_int()
             self.pango.pango_layout_get_pixel_size(t_layout, ctypes.byref(tw), ctypes.byref(th))
             self.gobj.g_object_unref(t_layout)
 
-            badge_w = bw.value + 14
-            text_w = min(740, tw.value)
-            # Left pad 22 + dot 11 + gap 12 + badge_w + gap 12 + text_w + right pad 22
-            total_w = max(300, min(920, 22 + 11 + 12 + badge_w + 12 + text_w + 22))
-            total_h = max(54, max(bh.value + 10, th.value) + 24)
+            text_w = min(max_text_w, tw.value)
+            # Left pad 22 + dot 11 + gap 12 + badge_w + gap 12 + text_w + optional clear pill + right pad 22
+            total_w = max(300, min(960, 22 + 11 + 12 + badge_w + 12 + text_w + clear_extra + 22))
+            total_h = max(54, min(220, max(bh.value + 10, th.value, clear_h) + 28))
             return int(total_w), int(total_h)
         finally:
             self.cairo.cairo_destroy(cr)
@@ -193,13 +226,16 @@ class _CairoPango:
         text: str,
         hint: str,
         dot_alpha: float,
-    ) -> None:
+        can_clear: bool = False,
+        clear_hovered: bool = False,
+    ) -> tuple[int, int, int, int] | None:
         stride = width * 4
         c_buf = (ctypes.c_ubyte * (stride * height)).from_buffer(buf)
         surf = self.cairo.cairo_image_surface_create_for_data(
             c_buf, CAIRO_FORMAT_ARGB32, width, height, stride
         )
         cr = self.cairo.cairo_create(surf)
+        clear_rect: tuple[int, int, int, int] | None = None
         try:
             # Clear to full transparency
             self.cairo.cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR)
@@ -247,10 +283,40 @@ class _CairoPango:
             self.pc.pango_cairo_show_layout(cr, b_layout)
             self.gobj.g_object_unref(b_layout)
 
+            # Optional interactive Clear pill on the right
+            right_reserved = 22.0
+            if can_clear:
+                c_layout = self.pc.pango_cairo_create_layout(cr)
+                self.pango.pango_layout_set_font_description(c_layout, self.font_badge)
+                c_bytes = CLEAR_LABEL.encode("utf-8")
+                self.pango.pango_layout_set_text(c_layout, c_bytes, len(c_bytes))
+                cw, ch = ctypes.c_int(), ctypes.c_int()
+                self.pango.pango_layout_get_pixel_size(c_layout, ctypes.byref(cw), ctypes.byref(ch))
+
+                btn_w = float(cw.value + 18)
+                btn_h = float(max(26, ch.value + 10))
+                btn_x = width - 16.0 - btn_w
+                btn_y = (height - btn_h) / 2.0
+                right_reserved = (width - btn_x) + 12.0
+                clear_rect = (int(btn_x), int(btn_y), int(math.ceil(btn_w)), int(math.ceil(btn_h)))
+
+                self._rounded_rect(cr, btn_x, btn_y, btn_w, btn_h, btn_h / 2.0)
+                fill_a = 0.30 if clear_hovered else 0.16
+                self.cairo.cairo_set_source_rgba(cr, 0xF8 / 255.0, 0x71 / 255.0, 0x71 / 255.0, fill_a)
+                self.cairo.cairo_fill_preserve(cr)
+                self.cairo.cairo_set_source_rgba(cr, 0xF8 / 255.0, 0x71 / 255.0, 0x71 / 255.0, 0.55)
+                self.cairo.cairo_set_line_width(cr, 1.0)
+                self.cairo.cairo_stroke(cr)
+
+                self.cairo.cairo_set_source_rgba(cr, 0xFE / 255.0, 0xCA / 255.0, 0xCA / 255.0, 1.0)
+                self.cairo.cairo_move_to(cr, btn_x + 9.0, btn_y + (btn_h - ch.value) / 2.0)
+                self.pc.pango_cairo_show_layout(cr, c_layout)
+                self.gobj.g_object_unref(c_layout)
+
             # Main text (left-elided so the newest spoken tail stays visible)
             display_text = text if text else (hint if hint else "Listening...")
             text_x = badge_x + badge_w + 12.0
-            max_text_w = max(80.0, width - text_x - 22.0)
+            max_text_w = max(80.0, width - text_x - right_reserved)
 
             t_layout = self.pc.pango_cairo_create_layout(cr)
             font = (
@@ -260,6 +326,8 @@ class _CairoPango:
             )
             self.pango.pango_layout_set_font_description(t_layout, font)
             self.pango.pango_layout_set_width(t_layout, int(max_text_w * PANGO_SCALE))
+            self.pango.pango_layout_set_wrap(t_layout, PANGO_WRAP_WORD_CHAR)
+            self.pango.pango_layout_set_height(t_layout, -HUD_MAX_TEXT_LINES)
             self.pango.pango_layout_set_ellipsize(t_layout, PANGO_ELLIPSIZE_START)
             t_bytes = display_text.encode("utf-8")
             self.pango.pango_layout_set_text(t_layout, t_bytes, len(t_bytes))
@@ -279,6 +347,7 @@ class _CairoPango:
             self.gobj.g_object_unref(t_layout)
 
             self.cairo.cairo_surface_flush(surf)
+            return clear_rect
         finally:
             self.cairo.cairo_destroy(cr)
             self.cairo.cairo_surface_destroy(surf)
@@ -349,6 +418,9 @@ class WaylandHud:
         self.compositor_id = 0
         self.shm_id = 0
         self.layer_shell_id = 0
+        self.seat_id = 0
+        self.pointer_id = 0
+        self.touch_id = 0
         self.surface_id = 0
         self.layer_surface_id = 0
         self.configured = False
@@ -360,6 +432,14 @@ class WaylandHud:
         self.state = "idle"
         self.text = ""
         self.hint = ""
+        self.can_clear = False
+        self._clear_btn_rect: tuple[int, int, int, int] | None = None
+        self._last_input_rect: tuple[int, int, int, int] | None = None
+        self._clear_hovered = False
+        self._pointer_in_surface = False
+        self._pointer_x = -1.0
+        self._pointer_y = -1.0
+        self._needs_redraw = False
         self._pulse_t0 = time.monotonic()
 
         self._init_wayland()
@@ -430,6 +510,82 @@ class WaylandHud:
             self.closed = True
         elif oid in self.buffers and op == 0:
             self.buffers[oid].busy = False
+        elif oid == self.seat_id and op == 0 and len(payload) >= 4:
+            caps = struct.unpack_from("<I", payload, 0)[0]
+            if (caps & WL_SEAT_CAP_POINTER) and self.pointer_id == 0:
+                self.pointer_id = self.alloc_id()
+                self.send(self.seat_id, 0, struct.pack("<I", self.pointer_id))  # get_pointer
+            if (caps & WL_SEAT_CAP_TOUCH) and self.touch_id == 0:
+                self.touch_id = self.alloc_id()
+                self.send(self.seat_id, 2, struct.pack("<I", self.touch_id))  # get_touch
+        elif oid == self.pointer_id:
+            if op == 0 and len(payload) >= 16:  # enter(serial, surface, sx, sy)
+                _serial, surf, fx, fy = struct.unpack_from("<IIii", payload, 0)
+                self._pointer_in_surface = surf == self.surface_id
+                self._pointer_x = fx / 256.0
+                self._pointer_y = fy / 256.0
+                self._update_hover()
+            elif op == 1:  # leave
+                self._pointer_in_surface = False
+                self._update_hover()
+            elif op == 2 and len(payload) >= 12:  # motion(time, sx, sy)
+                _t, fx, fy = struct.unpack_from("<Iii", payload, 0)
+                self._pointer_x = fx / 256.0
+                self._pointer_y = fy / 256.0
+                self._update_hover()
+            elif op == 3 and len(payload) >= 16:  # button(serial, time, button, state)
+                _serial, _t, btn, st = struct.unpack_from("<IIII", payload, 0)
+                if (
+                    btn == BTN_LEFT
+                    and st == 1
+                    and self.can_clear
+                    and self._pointer_in_surface
+                    and self._point_in_clear_btn(self._pointer_x, self._pointer_y)
+                ):
+                    self._trigger_clear()
+        elif oid == self.touch_id and op == 0 and len(payload) >= 24:  # down(serial, time, surf, id, x, y)
+            _serial, _t, surf, _tid, fx, fy = struct.unpack_from("<IIIiii", payload, 0)
+            if surf == self.surface_id and self.can_clear and self._point_in_clear_btn(fx / 256.0, fy / 256.0):
+                self._trigger_clear()
+
+    def _point_in_clear_btn(self, x: float, y: float) -> bool:
+        rect = self._clear_btn_rect
+        if rect is None:
+            return False
+        bx, by, bw, bh = rect
+        return (bx - 4) <= x <= (bx + bw + 4) and (by - 4) <= y <= (by + bh + 4)
+
+    def _update_hover(self) -> None:
+        now_hovered = (
+            self.can_clear
+            and self._pointer_in_surface
+            and self._point_in_clear_btn(self._pointer_x, self._pointer_y)
+        )
+        if now_hovered != self._clear_hovered:
+            self._clear_hovered = now_hovered
+            self._needs_redraw = True
+
+    def _trigger_clear(self) -> None:
+        try:
+            sys.stdout.write(json.dumps({"action": "clear_last"}) + "\n")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        self.can_clear = False
+        self._clear_hovered = False
+        self._needs_redraw = True
+
+    def _set_input_region(self, rect: tuple[int, int, int, int] | None) -> None:
+        if self.surface_id == 0:
+            return
+        region_id = self.alloc_id()
+        self.send(self.compositor_id, 1, struct.pack("<I", region_id))  # create_region
+        if rect is not None:
+            rx, ry, rw, rh = rect
+            self.send(region_id, 1, struct.pack("<iiii", rx, ry, rw, rh))  # wl_region.add
+        self.send(self.surface_id, 5, struct.pack("<I", region_id))  # set_input_region
+        self.send(region_id, 0)  # wl_region.destroy
+        self._last_input_rect = rect
 
     def _bind(self, iface: str, max_ver: int) -> int:
         if iface not in self.globals:
@@ -449,18 +605,18 @@ class WaylandHud:
         self.compositor_id = self._bind("wl_compositor", 4)
         self.shm_id = self._bind("wl_shm", 1)
         self.layer_shell_id = self._bind("zwlr_layer_shell_v1", 4)
+        if "wl_seat" in self.globals:
+            self.seat_id = self._bind("wl_seat", 5)
+            self._roundtrip()
 
     def _map_surface(self) -> None:
         if self.surface_id != 0:
             return
         self.configured = False
-        # Create surface with empty input region (click-through)
+        # Create surface with empty input region by default (click-through except Clear pill)
         self.surface_id = self.alloc_id()
         self.send(self.compositor_id, 0, struct.pack("<I", self.surface_id))
-        empty_region = self.alloc_id()
-        self.send(self.compositor_id, 1, struct.pack("<I", empty_region))
-        self.send(self.surface_id, 5, struct.pack("<I", empty_region))  # set_input_region
-        self.send(empty_region, 0)  # wl_region.destroy
+        self._set_input_region(None)
 
         # Create overlay layer surface anchored to bottom center
         self.layer_surface_id = self.alloc_id()
@@ -491,6 +647,10 @@ class WaylandHud:
                 pass
             self.surface_id = 0
         self.configured = False
+        self._clear_btn_rect = None
+        self._last_input_rect = None
+        self._clear_hovered = False
+        self._pointer_in_surface = False
         self._clear_buffers()
 
     def _clear_buffers(self) -> None:
@@ -516,7 +676,7 @@ class WaylandHud:
             self._unmap_surface()
             return
 
-        new_w, new_h = self.gfx.measure_pill(self.state, self.text, self.hint)
+        new_w, new_h = self.gfx.measure_pill(self.state, self.text, self.hint, can_clear=self.can_clear)
         if self.surface_id == 0:
             self.width, self.height = new_w, new_h
             self._map_surface()
@@ -526,7 +686,7 @@ class WaylandHud:
             self.send(self.surface_id, 6)
             self._roundtrip()
 
-        if not self.configured:
+        if self.closed or not self.configured:
             return
 
         if self.state in PULSING_STATES:
@@ -537,7 +697,19 @@ class WaylandHud:
             dot_alpha = 1.0
 
         buf = self._acquire_buffer(self.width, self.height)
-        self.gfx.render(buf.mm, self.width, self.height, self.state, self.text, self.hint, dot_alpha)
+        self._clear_btn_rect = self.gfx.render(
+            buf.mm,
+            self.width,
+            self.height,
+            self.state,
+            self.text,
+            self.hint,
+            dot_alpha,
+            can_clear=self.can_clear,
+            clear_hovered=self._clear_hovered,
+        )
+        if self._clear_btn_rect != self._last_input_rect:
+            self._set_input_region(self._clear_btn_rect)
         buf.busy = True
         self.send(self.surface_id, 1, struct.pack("<Iii", buf.buf_id, 0, 0))  # attach
         self.send(self.surface_id, 2, struct.pack("<iiii", 0, 0, self.width, self.height))  # damage
@@ -549,6 +721,9 @@ class WaylandHud:
         self.state = str(data.get("state") or "idle")
         self.text = str(data.get("text") or "")
         self.hint = str(data.get("hint") or "")
+        self.can_clear = bool(data.get("can_clear", False))
+        if not self.can_clear:
+            self._clear_hovered = False
         if self.visible and not was_visible:
             self._pulse_t0 = time.monotonic()
         self._redraw()
@@ -572,6 +747,9 @@ class WaylandHud:
                     self._dispatch(oid, op, payload)
                 if self.closed:
                     break
+                if self._needs_redraw:
+                    self._needs_redraw = False
+                    self._redraw()
 
             if in_fd in r:
                 try:

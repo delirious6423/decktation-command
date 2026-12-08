@@ -19,18 +19,24 @@ import voice_server
 class FakeStream:
     def __init__(self, text: str) -> None:
         self.samples: list[float] = []
+        self.options: dict[str, str] = {}
         self.result = SimpleNamespace(text=text)
 
     def accept_waveform(self, _sr: int, samples) -> None:
         self.samples = list(samples)
 
+    def set_option(self, key: str, value: str) -> None:
+        self.options[key] = value
+
 
 class FakeASR:
     def __init__(self, text: str = "hello world") -> None:
         self.text = text
+        self.last_stream: FakeStream | None = None
 
     def create_stream(self) -> FakeStream:
-        return FakeStream(self.text)
+        self.last_stream = FakeStream(self.text)
+        return self.last_stream
 
     def decode_stream(self, _stream: FakeStream) -> None:
         return None
@@ -130,6 +136,57 @@ class TestVoiceServer(unittest.TestCase):
                 voice_server.asr_engine = old_asr
                 voice_server.asr_last_used = old_last
                 voice_server.IDLE_UNLOAD_SECONDS = old_idle
+
+        self._run(scenario())
+
+    def test_language_option_and_no_per_request_malloc_trim(self) -> None:
+        async def scenario() -> None:
+            old_asr = voice_server.asr_engine
+            old_lang = voice_server.DEFAULT_LANGUAGE
+            fake = FakeASR("from here")
+            voice_server.asr_engine = fake
+            voice_server.DEFAULT_LANGUAGE = "English"
+            try:
+                with patch.object(voice_server, "_trim_malloc_only") as mock_trim:
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        pcm = (np.zeros(1600, dtype=np.int16)).tobytes()
+                        # Uses server default language
+                        r1 = await client.post("/v1/audio/transcriptions/pcm16", content=pcm)
+                        self.assertEqual(r1.status_code, 200)
+                        assert fake.last_stream is not None
+                        self.assertEqual(fake.last_stream.options.get("language"), "English")
+
+                        # Per-request query param overrides default
+                        r2 = await client.post("/v1/audio/transcriptions/pcm16?language=Chinese", content=pcm)
+                        self.assertEqual(r2.status_code, 200)
+                        self.assertEqual(fake.last_stream.options.get("language"), "Chinese")
+
+                        # Multipart /v1/audio/transcriptions language form field
+                        import io as _io
+
+                        import soundfile as _sf
+
+                        wav_buf = _io.BytesIO()
+                        _sf.write(wav_buf, np.zeros(1600, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+                        r3 = await client.post(
+                            "/v1/audio/transcriptions",
+                            files={"file": ("clip.wav", wav_buf.getvalue(), "audio/wav")},
+                            data={"language": "Japanese"},
+                        )
+                        self.assertEqual(r3.status_code, 200)
+                        self.assertEqual(fake.last_stream.options.get("language"), "Japanese")
+
+                        # Per-request malloc_trim must NOT be called during transcription
+                        mock_trim.assert_not_called()
+
+                        # Unload still calls malloc_trim via _release_memory_to_os
+                        u = await client.post("/v1/models/unload")
+                        self.assertEqual(u.status_code, 200)
+                        self.assertEqual(mock_trim.call_count, 1)
+            finally:
+                voice_server.asr_engine = old_asr
+                voice_server.DEFAULT_LANGUAGE = old_lang
 
         self._run(scenario())
 
@@ -739,6 +796,341 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertFalse(state["visible"])
             self.assertEqual(state["state"], "idle")
             daemon.hud.close()
+
+    def test_stitch_transcript_pair_and_join(self) -> None:
+        # Short pause removes spurious mid-sentence period and lowercases continuation
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("I went to the store.", None), ("And then I came home.", 0.6)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=True,
+            ),
+            "I went to the store and then I came home.",
+        )
+        # Long pause preserves sentence boundary
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("We are done.", None), ("Next sentence.", 1.8)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=True,
+            ),
+            "We are done. Next sentence.",
+        )
+        # Preserves 'I' / contractions and acronyms
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("I went to the store.", None), ("I'm back now.", 0.4), ("API worked.", 0.5)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=True,
+            ),
+            "I went to the store I'm back now API worked.",
+        )
+        # Preserves explicit ?, !, and ellipsis
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("Are you sure?", None), ("Yes!", 0.4), ("Wait...", 0.4), ("Okay.", 0.4)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=True,
+            ),
+            "Are you sure? Yes! Wait... Okay.",
+        )
+        # Disabling lowercase heuristic keeps original case after stripped period
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("Go to the store.", None), ("And then.", 0.5)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=False,
+            ),
+            "Go to the store And then.",
+        )
+        # CJK punctuation is untouched
+        self.assertEqual(
+            dictation_daemon.join_stitched_transcripts(
+                [("我去商店。", None), ("然後回家。", 0.5)],
+                sentence_pause_sec=1.5,
+                lowercase_continuation=True,
+            ),
+            "我去商店。然後回家。",
+        )
+
+    def test_merge_audio_segments_and_worker_coalescing(self) -> None:
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        s1 = dictation_daemon.CapturedSegment(samples=np.ones(16000, dtype=np.float32), gap_sec=None, start_sample=0)
+        s2 = dictation_daemon.CapturedSegment(samples=np.full(16000, 2.0, dtype=np.float32), gap_sec=0.5, start_sample=24000)
+        s3 = dictation_daemon.CapturedSegment(samples=np.full(16000, 3.0, dtype=np.float32), gap_sec=2.0, start_sample=72000)
+
+        # Short gap within cap merges cleanly
+        merged = dictation_daemon.merge_audio_segments(s1, s2, max_gap_sec=1.2, max_duration_sec=12.0)
+        self.assertIsNotNone(merged)
+        assert merged is not None
+        self.assertEqual(len(merged.samples), 16000 + int(round(0.35 * 16000)) + 16000)
+
+        # Long gap refuses merge
+        self.assertIsNone(dictation_daemon.merge_audio_segments(s2, s3, max_gap_sec=1.2, max_duration_sec=12.0))
+        # Duration cap refuses merge
+        self.assertIsNone(dictation_daemon.merge_audio_segments(s1, s2, max_gap_sec=1.2, max_duration_sec=1.5))
+
+        # Worker coalesces s1+s2 into 1 ASR call and sends s3 as a 2nd call
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon._segment_flush_event = threading.Event()
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=8)
+            daemon.active = True
+            daemon._in_speech = False
+            daemon._pending_segments = 3
+            daemon.zh_converter = None
+            daemon.button = "NONE"
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+            daemon.debug_dump_dir = Path(tmp) / "dump"
+            daemon._debug_seq = 0
+            daemon.server_url = "http://test"
+
+            posted_lens: list[int] = []
+            pasted: list[str] = []
+
+            def fake_post(_url, **kwargs):
+                posted_lens.append(len(kwargs["content"]) // 2)
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"text": f"chunk {len(posted_lens)}", "latency_ms": 50.0, "rtf": 0.1},
+                )
+
+            daemon.http = SimpleNamespace(post=fake_post)
+            daemon._paste_text = lambda txt: pasted.append(txt)  # type: ignore[method-assign]
+
+            daemon.segment_queue.put(s1)
+            daemon.segment_queue.put(s2)
+            daemon.segment_queue.put(s3)
+            daemon.segment_queue.put(None)
+            with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.0):
+                daemon._transcribe_worker()
+
+            self.assertEqual(len(posted_lens), 2)
+            pad_samples = 2 * int(round(dictation_daemon.SAMPLE_RATE * (dictation_daemon.SEGMENT_PAD_MS / 1000.0)))
+            self.assertEqual(posted_lens[0], len(merged.samples) + pad_samples)
+            self.assertEqual(posted_lens[1], len(s3.samples) + pad_samples)
+            self.assertEqual(pasted, ["chunk 1", "chunk 2"])
+            self.assertEqual(daemon._pending_segments, 0)
+            # Debug dump saved 2 WAVs + 2 JSONL entries
+            wavs = sorted((Path(tmp) / "dump").glob("*.wav"))
+            self.assertEqual(len(wavs), 2)
+            lines = (Path(tmp) / "dump" / "segments.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            daemon.hud.close()
+
+    def test_vad_discard_floor_and_debug_dump(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        class FakeVad:
+            def __init__(self, segs):
+                self._segs = list(segs)
+
+            def empty(self) -> bool:
+                return not self._segs
+
+            @property
+            def front(self):
+                return self._segs[0]
+
+            def pop(self) -> None:
+                self._segs.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=8)
+            daemon._pending_segments = 0
+            daemon._in_speech = True
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._last_vad_end_sample = None
+            daemon.debug_dump_dir = Path(tmp) / "vad_dump"
+            daemon._debug_seq = 0
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+
+            # Seg 1: 0.08s (< 0.10s floor -> discarded); Seg 2: 0.14s (>= 0.10s floor -> kept, would have been dropped at old 0.20s!)
+            short_seg = SimpleNamespace(start=0, samples=np.zeros(int(0.08 * 16000), dtype=np.float32))
+            from_seg = SimpleNamespace(start=16000, samples=np.ones(int(0.14 * 16000), dtype=np.float32))
+            daemon.vad = FakeVad([short_seg, from_seg])
+
+            with patch.object(dictation_daemon, "MIN_SEGMENT_SEC", 0.10):
+                daemon._drain_vad_segments()
+
+            self.assertEqual(daemon._pending_segments, 1)
+            queued = daemon.segment_queue.get_nowait()
+            self.assertIsInstance(queued, dictation_daemon.CapturedSegment)
+            self.assertEqual(len(queued.samples), int(0.14 * 16000))
+            self.assertAlmostEqual(queued.gap_sec, (16000 - int(0.08 * 16000)) / 16000.0, places=3)
+
+            # Discarded segment was dumped to debug_dump_dir
+            discarded_wavs = list((Path(tmp) / "vad_dump").glob("*_discarded.wav"))
+            self.assertEqual(len(discarded_wavs), 1)
+            meta = json.loads((Path(tmp) / "vad_dump" / "segments.jsonl").read_text(encoding="utf-8").strip())
+            self.assertTrue(meta["discarded"])
+            daemon.hud.close()
+
+    def test_new_vad_and_stitch_config_defaults(self) -> None:
+        self.assertAlmostEqual(dictation_daemon.MIN_SILENCE_SEC, 0.70, places=2)
+        self.assertAlmostEqual(dictation_daemon.MIN_SPEECH_SEC, 0.15, places=2)
+        self.assertAlmostEqual(dictation_daemon.VAD_THRESHOLD, 0.45, places=2)
+        self.assertAlmostEqual(dictation_daemon.MIN_SEGMENT_SEC, 0.10, places=2)
+        self.assertEqual(dictation_daemon.SEGMENT_PAD_MS, 160)
+        self.assertEqual(dictation_daemon.PREROLL_FRAMES, 15)
+        self.assertEqual(dictation_daemon.DEBUG_DUMP_DIR, "")
+
+    def test_start_dictation_waits_for_cold_mic_before_chime(self) -> None:
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.active = False
+            daemon.warm_mic = True
+            daemon.button = "DPAD_UP"
+            daemon._in_speech = False
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon.preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._last_speech_ts = 0.0
+            daemon._last_vad_end_sample = None
+            daemon._segment_flush_event = threading.Event()
+            daemon._mic_wake_event = threading.Event()
+            daemon._mic_ready_event = threading.Event()
+            daemon._mic_reader_alive = True
+            daemon.flush_requested = False
+            daemon.chime_files = {}
+            daemon.vad = SimpleNamespace(reset=lambda: None)
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+            daemon._trigger_model_warmup = lambda **_kw: None  # type: ignore[method-assign]
+
+            events: list[str] = []
+
+            def simulate_mic_ready() -> None:
+                time.sleep(0.08)
+                events.append("mic_ready")
+                daemon._mic_ready_event.set()
+
+            threading.Thread(target=simulate_mic_ready, daemon=True).start()
+            with patch.object(dictation_daemon, "play_chime", side_effect=lambda *_a, **_kw: events.append("chime")):
+                daemon.start_dictation()
+
+            self.assertEqual(events, ["mic_ready", "chime"])
+            daemon.hud.close()
+
+    def test_hud_clear_pill_pointer_touch_and_clear_last_segment(self) -> None:
+        import io
+        import json
+        import struct
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        import wayland_hud
+
+        # 1. WaylandHud pointer click & touch tap inside Clear pill emit {"action": "clear_last"}
+        wh = object.__new__(wayland_hud.WaylandHud)
+        wh.surface_id = 10
+        wh.seat_id = 20
+        wh.pointer_id = 21
+        wh.touch_id = 22
+        wh._registry_id = 2
+        wh.layer_surface_id = 0
+        wh.buffers = {}
+        wh.visible = True
+        wh.configured = False
+        wh.can_clear = True
+        wh._clear_btn_rect = (200, 14, 70, 26)
+        wh._clear_hovered = False
+        wh._pointer_in_surface = False
+        wh._pointer_x = -1.0
+        wh._pointer_y = -1.0
+
+        out_buf = io.StringIO()
+        with patch.object(wayland_hud.sys, "stdout", out_buf):
+            # Pointer enters outside button -> click ignored
+            wh._dispatch(21, 0, struct.pack("<IIii", 1, 10, 50 * 256, 20 * 256))
+            wh._dispatch(21, 3, struct.pack("<IIII", 2, 100, wayland_hud.BTN_LEFT, 1))
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertTrue(wh.can_clear)
+
+            # Pointer moves into button -> click triggers clear_last
+            wh._dispatch(21, 2, struct.pack("<Iii", 110, 220 * 256, 25 * 256))
+            self.assertTrue(wh._clear_hovered)
+            wh._dispatch(21, 3, struct.pack("<IIII", 3, 120, wayland_hud.BTN_LEFT, 1))
+            self.assertEqual(json.loads(out_buf.getvalue().strip()), {"action": "clear_last"})
+            self.assertFalse(wh.can_clear)
+
+            # Touch down inside button triggers clear_last
+            wh.can_clear = True
+            out_buf2 = io.StringIO()
+            with patch.object(wayland_hud.sys, "stdout", out_buf2):
+                wh._dispatch(22, 0, struct.pack("<IIIiii", 4, 130, 10, 0, 230 * 256, 24 * 256))
+                self.assertEqual(json.loads(out_buf2.getvalue().strip()), {"action": "clear_last"})
+
+        # 2. HudOverlay parses JSON on stdout and QML console.log on stderr
+        with tempfile.TemporaryDirectory() as tmp:
+            received: list[str] = []
+            hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True, on_action=received.append)
+            fake_proc = SimpleNamespace(
+                pid=999999,
+                stdout=io.BytesIO(b'{"action": "clear_last"}\n'),
+                stderr=io.BytesIO(b"qml: DECKVOX_ACTION:clear_last\n"),
+                wait=lambda timeout=None: 0,
+            )
+            hud._expected_exits.add(999999)
+            hud._watch_stdout(fake_proc)  # type: ignore[arg-type]
+            hud._watch_stderr_and_exit(fake_proc)  # type: ignore[arg-type]
+            self.assertEqual(received, ["clear_last", "clear_last"])
+
+            # 3. clear_last_segment deletes last pasted chars, resets VAD, stays listening, hides Clear pill
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon._clip_lock = threading.Lock()
+            daemon.active = True
+            daemon._in_speech = True
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._last_vad_end_sample = 32000
+            daemon._last_speech_ts = 0.0
+            daemon._last_pasted_len = 12
+            vad_resets = []
+            daemon.vad = SimpleNamespace(reset=lambda: vad_resets.append(True))
+            sent_keys: list[tuple[str, bool, int]] = []
+            daemon.kbd = SimpleNamespace(
+                available=True,
+                send_key=lambda key, ctrl=False, shift=False, repeat=1: sent_keys.append((key, ctrl, repeat)),
+            )
+            daemon.hud = hud
+            hud.update(visible=True, state="committed", text="wrong text", can_clear=True)
+
+            daemon.clear_last_segment()
+            self.assertEqual(sent_keys, [("backspace", False, 12)])
+            self.assertEqual(daemon._last_pasted_len, 0)
+            self.assertTrue(daemon.active)
+            self.assertEqual(len(vad_resets), 1)
+            state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "listening")
+            self.assertFalse(state["can_clear"])
+
+            # 4. Long segment (>120 chars) falls back to Ctrl+Z and inactive mode shows command feedback
+            sent_keys.clear()
+            daemon.active = False
+            daemon._last_pasted_len = 150
+            daemon.clear_last_segment()
+            self.assertEqual(sent_keys, [("z", True, 1)])
+            state2 = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state2["state"], "command")
+            self.assertFalse(state2["can_clear"])
+            hud.close()
 
 
 if __name__ == "__main__":
