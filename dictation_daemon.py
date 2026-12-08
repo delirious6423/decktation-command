@@ -65,7 +65,7 @@ try:
 except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 logging.basicConfig(
     level=os.environ.get("DICTATION_LOG_LEVEL", "INFO").upper(),
@@ -184,6 +184,8 @@ ASR_LANGUAGE = _cfg_str("DICTATION_LANGUAGE", "language", "").strip()
 DEBUG_DUMP_DIR = _cfg_str("DICTATION_DEBUG_DUMP_DIR", "debug_dump_dir", "").strip()
 STITCH_SEGMENTS = _cfg_bool("DICTATION_STITCH_SEGMENTS", "stitch_segments", True)
 STITCH_MERGE_WAIT_SEC = max(0.0, _cfg_float("DICTATION_STITCH_MERGE_WAIT", "stitch_merge_wait_seconds", 0.35))
+STITCH_SHORT_CMD_MAX_SEC = max(0.0, _cfg_float("DICTATION_STITCH_SHORT_MAX_SEC", "stitch_short_command_max_seconds", 1.40))
+STITCH_SHORT_MERGE_WAIT_SEC = max(0.0, _cfg_float("DICTATION_STITCH_SHORT_WAIT", "stitch_short_merge_wait_seconds", 0.10))
 STITCH_MAX_GAP_SEC = max(0.0, _cfg_float("DICTATION_STITCH_MAX_GAP", "stitch_max_gap_seconds", 1.20))
 STITCH_MAX_DURATION_SEC = max(1.0, _cfg_float("DICTATION_STITCH_MAX_DURATION", "stitch_max_duration_seconds", 12.0))
 STITCH_PUNCTUATION = _cfg_bool("DICTATION_STITCH_PUNCTUATION", "stitch_punctuation", True)
@@ -392,6 +394,25 @@ def trigger_deck_haptic(fd: int | None, kind: str = "start", enabled: bool = ENA
         return True
     except OSError:
         return False
+
+
+def apply_vocabulary_aliases(text: str, vocab: dict[str, str] | None) -> str:
+    """Apply deterministic post-ASR vocabulary replacements from `[vocabulary]` in config.toml."""
+    if not text or not vocab:
+        return text
+    out = text
+    for src in sorted(vocab, key=len, reverse=True):
+        dst = vocab[src]
+        if not src:
+            continue
+        is_ascii_word = all(ord(c) < 128 for c in src) and (src[0].isalnum() or src[-1].isalnum())
+        escaped = re.escape(src)
+        if is_ascii_word:
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+        else:
+            pat = re.compile(escaped, re.IGNORECASE)
+        out = pat.sub(lambda _m, rep=dst: rep, out)
+    return out
 
 
 def is_terminal_window_class(wm_class: str | None) -> bool:
@@ -2907,8 +2928,14 @@ class ContinuousDictationDaemon:
                 nxt_item = self.segment_queue.get_nowait()
                 got_next = True
             except queue.Empty:
-                if STITCH_MERGE_WAIT_SEC > 0 and not self.stop_event.is_set():
-                    deadline = time.monotonic() + STITCH_MERGE_WAIT_SEC
+                cur_dur = len(seg.samples) / float(SAMPLE_RATE)
+                wait_budget = (
+                    min(STITCH_MERGE_WAIT_SEC, STITCH_SHORT_MERGE_WAIT_SEC)
+                    if cur_dur <= STITCH_SHORT_CMD_MAX_SEC
+                    else STITCH_MERGE_WAIT_SEC
+                )
+                if wait_budget > 0 and not self.stop_event.is_set():
+                    deadline = time.monotonic() + wait_budget
                     while not self.stop_event.is_set():
                         with self.state_lock:
                             still_active = self.active
@@ -3020,6 +3047,31 @@ class ContinuousDictationDaemon:
                     else:
                         text = convert_chinese(raw_text, self.zh_converter)
 
+                    text = apply_vocabulary_aliases(text, getattr(self, "vocab_aliases", None))
+
+                    # Live cross-chunk punctuation stitching on short mid-sentence pauses
+                    leading_bs = 0
+                    paste_payload = text
+                    prev_chunk = getattr(self, "_session_last_text", "")
+                    if (
+                        STITCH_PUNCTUATION
+                        and prev_chunk
+                        and seg.gap_sec is not None
+                        and getattr(getattr(self, "kbd", None), "available", False)
+                    ):
+                        new_prev, new_next = stitch_transcript_pair(
+                            prev_chunk,
+                            text,
+                            seg.gap_sec,
+                            sentence_pause_sec=STITCH_SENTENCE_PAUSE_SEC,
+                            lowercase_continuation=STITCH_LOWERCASE_CONTINUATION,
+                        )
+                        if new_prev != prev_chunk:
+                            had_space = _needs_trailing_space(prev_chunk)
+                            leading_bs = (len(prev_chunk) - len(new_prev)) + (1 if had_space else 0)
+                            sep = " " if _needs_trailing_space(new_prev) else ""
+                            paste_payload = f"{sep}{new_next}"
+
                     self._dump_debug_segment(
                         samples,
                         duration_sec=dur_sec,
@@ -3030,7 +3082,12 @@ class ContinuousDictationDaemon:
                         rtf=data.get("rtf"),
                     )
                     logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
-                    self._paste_text(text)
+                    if leading_bs > 0:
+                        self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs)
+                        self._record_transcript_history(text)
+                    else:
+                        self._paste_text(text)
+                    self._session_last_text = text
 
                     with self.state_lock:
                         self._pending_segments = max(0, self._pending_segments - 1)

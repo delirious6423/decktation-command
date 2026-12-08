@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deckvox"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-first, low-RAM OpenAI-compatible ASR server and hardware-triggered continuous dictation daemon for Steam Deck and Linux Wayland."
 readme = "README.md"
 license = { file = "LICENSE" }

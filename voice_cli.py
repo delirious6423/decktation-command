@@ -32,7 +32,7 @@ import httpx
 import numpy as np
 import soundfile as sf
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 DEFAULT_URL = os.environ.get("VOICE_SERVER_URL", "http://127.0.0.1:8765")
 
 
