@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class VoiceAction:
-    kind: str  # "key" | "delete_last" | "clear_all" | "copy_all" | "delete_line" | "stop_dictation"
+    kind: str  # "key" | "delete_last" | "clear_all" | "copy_all" | "delete_line" | "paste_last" | "stop_dictation"
     label: str
     key: str = ""
     ctrl: bool = False
@@ -177,6 +177,20 @@ STANDALONE_COMMANDS: dict[str, VoiceAction] = {
     "重講": VoiceAction("delete_last", "⌫ 重講上一句"),
     "重說": VoiceAction("delete_last", "⌫ 重說上一句"),
     "重來一遍": VoiceAction("delete_last", "⌫ 重來上一句"),
+    # Re-paste last dictated transcript from history ring buffer
+    "paste last": VoiceAction("paste_last", "↻ Re-pasted last"),
+    "repaste": VoiceAction("paste_last", "↻ Re-pasted last"),
+    "re-paste": VoiceAction("paste_last", "↻ Re-pasted last"),
+    "paste again": VoiceAction("paste_last", "↻ Re-pasted last"),
+    "paste last sentence": VoiceAction("paste_last", "↻ Re-pasted last"),
+    "重贴": VoiceAction("paste_last", "↻ 重贴上一句"),
+    "重贴上一句": VoiceAction("paste_last", "↻ 重贴上一句"),
+    "再贴一次": VoiceAction("paste_last", "↻ 重贴上一句"),
+    "贴上刚才那句": VoiceAction("paste_last", "↻ 重贴上一句"),
+    "重貼": VoiceAction("paste_last", "↻ 重貼上一句"),
+    "重貼上一句": VoiceAction("paste_last", "↻ 重貼上一句"),
+    "再貼一次": VoiceAction("paste_last", "↻ 重貼上一句"),
+    "貼上剛才那句": VoiceAction("paste_last", "↻ 重貼上一句"),
     # Undo / Redo
     "undo": VoiceAction("key", "↩ Undo", key="z", ctrl=True),
     "undo that": VoiceAction("key", "↩ Undo", key="z", ctrl=True),
@@ -367,7 +381,7 @@ STANDALONE_COMMANDS: dict[str, VoiceAction] = {
     "往右移": VoiceAction("key", "→ 右", key="right"),
     "往上移": VoiceAction("key", "↑ 上", key="up"),
     "往下移": VoiceAction("key", "↓ 下", key="down"),
-    # Hands-free stop
+    # Hands-free stop & non-destructive cancel
     "stop dictation": VoiceAction("stop_dictation", "⏹ Dictation OFF"),
     "stop listening": VoiceAction("stop_dictation", "⏹ Dictation OFF"),
     "pause dictation": VoiceAction("stop_dictation", "⏹ Dictation OFF"),

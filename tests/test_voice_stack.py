@@ -1261,5 +1261,119 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertEqual(calls[-1][0], ["/usr/bin/wl-copy", "--type", "image/png"])
             self.assertEqual(calls[-1][1], png_bytes)
 
+    def test_transcript_history_ring_buffer_repaste_pill_and_commands(self) -> None:
+        import io
+        import json
+        import struct
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        import wayland_hud
+
+        # Bilingual voice commands for paste_last and cancel_dictation
+        self.assertEqual(voice_commands.parse_voice_command("paste last").kind, "paste_last")
+        self.assertEqual(voice_commands.parse_voice_command("重貼上一句。").kind, "paste_last")
+        self.assertEqual(voice_commands.parse_voice_command("贴上刚才那句").kind, "paste_last")
+
+        # WaylandHud padded hit region + repaste button click
+        padded = wayland_hud.pad_hit_rect((100, 10, 80, 38), slop=4, max_w=960, max_h=224)
+        self.assertEqual(padded, (96, 6, 88, 46))
+
+        wh = object.__new__(wayland_hud.WaylandHud)
+        wh.surface_id = 10
+        wh.seat_id = 20
+        wh.pointer_id = 21
+        wh.touch_id = 22
+        wh._registry_id = 2
+        wh.layer_surface_id = 0
+        wh.buffers = {}
+        wh.visible = True
+        wh.configured = False
+        wh.can_clear = True
+        wh.can_repaste = True
+        wh._repaste_btn_rect = (110, 10, 78, 38)
+        wh._clear_btn_rect = (196, 10, 78, 38)
+        wh._clear_hovered = False
+        wh._repaste_hovered = False
+        wh._pointer_in_surface = False
+        wh._pointer_x = -1.0
+        wh._pointer_y = -1.0
+
+        out_buf = io.StringIO()
+        with patch.object(wayland_hud.sys, "stdout", out_buf):
+            # Touch inside 4px outer slop halo of repaste button triggers paste_last
+            wh._dispatch(22, 0, struct.pack("<IIIiii", 1, 100, 10, 0, 107 * 256, 20 * 256))
+            self.assertEqual(json.loads(out_buf.getvalue().strip()), {"action": "paste_last"})
+
+        # Ring buffer caps at maxlen and paste_last_transcript re-injects latest entry
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon._clip_lock = threading.Lock()
+            daemon.runtime_dir = Path(tmp)
+            daemon.history_file = Path(tmp) / "history.json"
+            daemon.last_transcript_file = Path(tmp) / "last_transcript.txt"
+            daemon.transcript_history = dictation_daemon.collections.deque(maxlen=3)
+            daemon.active = False
+            daemon._restore_timer = None
+            daemon._saved_clip = None
+            daemon._last_pasted_len = 0
+            daemon._last_pasted_in_terminal = False
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            pasted_texts: list[str] = []
+            daemon.clipboard = SimpleNamespace(
+                snapshot=lambda: None,
+                set_text=lambda t: (pasted_texts.append(t), True)[1],
+                restore=lambda _s: True,
+            )
+            daemon.kbd = SimpleNamespace(available=True, send_paste=lambda **_kw: None, send_key=lambda *_a, **_kw: None)
+
+            with patch.object(dictation_daemon, "detect_active_window_class", return_value="firefox"):
+                for msg in ("one", "two", "three", "four"):
+                    daemon._record_transcript_history(msg)
+                saved_hist = json.loads(daemon.history_file.read_text(encoding="utf-8"))
+                self.assertEqual([e["text"] for e in saved_hist], ["two", "three", "four"])
+                self.assertTrue(daemon.paste_last_transcript())
+                self.assertEqual(pasted_texts, ["four "])
+            daemon.hud.close()
+
+    def test_rms_level_quantization_dead_mic_warning_and_haptic_report(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        lvl0, zero0 = dictation_daemon.compute_rms_level(np.zeros(512, dtype=np.float32))
+        self.assertEqual((lvl0, zero0), (0, True))
+        lvl_loud, zero_loud = dictation_daemon.compute_rms_level(np.full(512, 0.25, dtype=np.float32))
+        self.assertFalse(zero_loud)
+        self.assertGreaterEqual(lvl_loud, 7)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon._in_speech = False
+            daemon._pending_segments = 0
+            daemon._zero_audio_frames = 0
+            daemon._dead_mic_warned = False
+            daemon._last_rms_level = -1
+            daemon._last_rms_push_ts = 0.0
+            daemon.button = "L4"
+            daemon.vad = SimpleNamespace(
+                accept_waveform=lambda _s: None,
+                is_speech_detected=lambda: False,
+                empty=lambda: True,
+            )
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+
+            with patch.object(dictation_daemon, "DEAD_MIC_WARN_SEC", 0.10):
+                for _ in range(5):
+                    daemon._feed_active_frame(np.zeros(512, dtype=np.float32))
+
+            state = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
+            self.assertIn("0 dB", state["hint"])
+            self.assertEqual(state["rms"], 0)
+            daemon.hud.close()
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""CLI helper for Deckvox local ASR server (Qwen3-ASR-0.6B INT8).
+"""CLI helper for Deckvox local ASR server and dictation daemon (Qwen3-ASR-0.6B INT8).
 
 Usage:
   voice_cli.py health
   voice_cli.py load
   voice_cli.py unload
   voice_cli.py toggle
+  voice_cli.py paste-last
+  voice_cli.py history
   voice_cli.py transcribe input.wav
   voice_cli.py ptt [--chat-url http://127.0.0.1:8080/v1/chat/completions]
   voice_cli.py selftest
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import mimetypes
 import os
 import shutil
@@ -30,6 +33,53 @@ import soundfile as sf
 
 __version__ = "0.2.0"
 DEFAULT_URL = os.environ.get("VOICE_SERVER_URL", "http://127.0.0.1:8765")
+
+
+def _runtime_dir() -> Path:
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(xdg_rt) / "deckvox"
+
+
+def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        check = subprocess.run(
+            [systemctl, "--user", "is-active", "--quiet", "deckvox-daemon.service"],
+            check=False,
+        )
+        if check.returncode == 0:
+            subprocess.run(
+                [systemctl, "--user", "kill", "--kill-who=main", "-s", sig_name, "deckvox-daemon.service"],
+                check=True,
+            )
+            return True
+
+    rt = _runtime_dir()
+    pid_file = rt / "dictation.pid"
+    if pid_file.is_file():
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            try:
+                os.kill(int(raw), sig_num)
+                return True
+            except ProcessLookupError:
+                pass
+    return False
+
+
+def _send_daemon_action(action: str) -> bool:
+    rt = _runtime_dir()
+    rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cmd_file = rt / "cli_command"
+    tmp_file = cmd_file.with_suffix(".tmp")
+    tmp_file.write_text(f"{action}\n", encoding="utf-8")
+    os.chmod(tmp_file, 0o600)
+    os.replace(tmp_file, cmd_file)
+    sig_num = getattr(signal, "SIGURG", signal.SIGUSR1)
+    if _send_daemon_signal("SIGURG", sig_num):
+        return True
+    cmd_file.unlink(missing_ok=True)
+    return False
 
 
 def cmd_health(args: argparse.Namespace) -> None:
@@ -51,32 +101,9 @@ def cmd_unload(args: argparse.Namespace) -> None:
 
 
 def cmd_toggle(_args: argparse.Namespace) -> None:
-    systemctl = shutil.which("systemctl")
-    if systemctl:
-        check = subprocess.run(
-            [systemctl, "--user", "is-active", "--quiet", "deckvox-daemon.service"],
-            check=False,
-        )
-        if check.returncode == 0:
-            subprocess.run(
-                [systemctl, "--user", "kill", "--kill-who=main", "-s", "SIGUSR1", "deckvox-daemon.service"],
-                check=True,
-            )
-            print("Toggled deckvox-daemon.service")
-            return
-
-    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg_rt:
-        pid_file = Path(xdg_rt) / "deckvox" / "dictation.pid"
-        if pid_file.is_file():
-            raw = pid_file.read_text(encoding="utf-8").strip()
-            if raw.isdigit():
-                try:
-                    os.kill(int(raw), signal.SIGUSR1)
-                    print(f"Sent SIGUSR1 to pid {raw}")
-                    return
-                except ProcessLookupError:
-                    pass
+    if _send_daemon_signal("SIGUSR1", signal.SIGUSR1):
+        print("Toggled deckvox-daemon.service")
+        return
 
     print(
         "Deckvox daemon is not running. "
@@ -84,6 +111,35 @@ def cmd_toggle(_args: argparse.Namespace) -> None:
         file=sys.stderr,
     )
     sys.exit(1)
+
+
+def cmd_paste_last(_args: argparse.Namespace) -> None:
+    if _send_daemon_action("paste_last"):
+        print("Re-pasted last transcript via Deckvox daemon")
+        return
+    last_file = _runtime_dir() / "last_transcript.txt"
+    if last_file.is_file():
+        print(last_file.read_text(encoding="utf-8"))
+        return
+    print("No recent transcript available (and Deckvox daemon is not running).", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    hist_file = _runtime_dir() / "history.json"
+    if not hist_file.is_file():
+        print("[]")
+        return
+    raw = hist_file.read_text(encoding="utf-8")
+    if getattr(args, "json", False):
+        print(raw)
+        return
+    items = json.loads(raw)
+    for idx, entry in enumerate(items, 1):
+        if isinstance(entry, dict):
+            print(f"{idx:2d}. [{entry.get('ts', '')}] {entry.get('text', '')}")
+        else:
+            print(f"{idx:2d}. {entry}")
 
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
@@ -199,6 +255,10 @@ def main() -> None:
     sub.add_parser("load")
     sub.add_parser("unload")
     sub.add_parser("toggle")
+    sub.add_parser("paste-last")
+
+    p_hist = sub.add_parser("history")
+    p_hist.add_argument("--json", action="store_true", help="Print raw JSON transcript ring buffer")
 
     p_tr = sub.add_parser("transcribe")
     p_tr.add_argument("audio")
@@ -216,6 +276,8 @@ def main() -> None:
         "load": cmd_load,
         "unload": cmd_unload,
         "toggle": cmd_toggle,
+        "paste-last": cmd_paste_last,
+        "history": cmd_history,
         "transcribe": cmd_transcribe,
         "ptt": cmd_ptt,
         "selftest": cmd_selftest,
