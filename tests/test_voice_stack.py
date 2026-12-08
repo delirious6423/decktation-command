@@ -1454,6 +1454,78 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertLess(elapsed, 0.45)
             self.assertEqual(chimes, [])
 
+            # Fast-path short command coalesce wait (<=1.4s waits ~0.08s instead of 0.35s)
+            daemon.cmd_queue.get_nowait()
+            daemon.active = True
+            short_cmd_seg = dictation_daemon.CapturedSegment(samples=np.ones(int(0.8 * 16000), dtype=np.float32))
+            t1 = time.monotonic()
+            with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.40), patch.object(
+                dictation_daemon, "STITCH_SHORT_MERGE_WAIT_SEC", 0.05
+            ):
+                daemon._coalesce_segments(short_cmd_seg)
+            self.assertLess(time.monotonic() - t1, 0.20)
+            daemon.hud.close()
+
+    def test_live_cross_chunk_punctuation_stitching_and_vocabulary_aliases(self) -> None:
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        vocab = {"deck vox": "Deckvox", "cube control": "kubectl", "语音助手": "Deckvox語音"}
+        self.assertEqual(
+            dictation_daemon.apply_vocabulary_aliases("Run cube control with deck vox and 语音助手.", vocab),
+            "Run kubectl with Deckvox and Deckvox語音.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon._segment_flush_event = threading.Event()
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=8)
+            daemon.active = True
+            daemon._in_speech = False
+            daemon._pending_segments = 2
+            daemon._utterance_gen = 0
+            daemon._session_last_text = ""
+            daemon.vocab_aliases = {"deck vox": "Deckvox"}
+            daemon.zh_converter = None
+            daemon.button = "NONE"
+            daemon.server_url = "http://test"
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+            daemon.kbd = SimpleNamespace(available=True)
+
+            replies = iter(["I tested deck vox.", "And it felt instant."])
+            daemon.http = SimpleNamespace(
+                post=lambda *_a, **_kw: SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"text": next(replies), "latency_ms": 30.0, "rtf": 0.1},
+                )
+            )
+            paste_calls: list[tuple[str, int]] = []
+            daemon._paste_text = lambda txt, *, record_history=True, leading_backspaces=0: paste_calls.append(  # type: ignore[method-assign]
+                (txt, leading_backspaces)
+            )
+
+            # Use 2.0s gap on Chunk 2? No: gap=1.30s (> STITCH_MAX_GAP_SEC 1.20s so unmerged in audio,
+            # < STITCH_SENTENCE_PAUSE_SEC 1.50s so stitched live via leading_backspaces=2!)
+            c1 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=None)
+            c2 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=1.30)
+            daemon.segment_queue.put(c1)
+            daemon.segment_queue.put(c2)
+            daemon.segment_queue.put(None)
+
+            with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.0):
+                daemon._transcribe_worker()
+
+            self.assertEqual(
+                paste_calls,
+                [
+                    ("I tested Deckvox.", 0),
+                    (" and it felt instant.", 2),
+                ],
+            )
             daemon.hud.close()
 
     def test_rms_level_quantization_dead_mic_warning_and_haptic_report(self) -> None:

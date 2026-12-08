@@ -42,7 +42,7 @@ try:
 except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 logging.basicConfig(
     level=os.environ.get("VOICE_LOG_LEVEL", "INFO").upper(),
