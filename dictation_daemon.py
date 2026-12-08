@@ -3,18 +3,18 @@
 
 Features:
 - Hardware button trigger via Steam Deck raw HID (VID 28DE / PID 1205, input2 interface),
-  supporting R1, L1, L4, R4, L5, R5, DPAD_UP, DPAD_RIGHT, DPAD_LEFT, DPAD_DOWN, or 'none' (signal/hotkey-only mode for non-Deck Linux).
-- Signal-safe toggle/stop via SIGUSR1 / SIGUSR2 (enqueued to the main loop; zero deadlock risk).
-- Real-time Silero VAD (sherpa-onnx) chunks continuous speech on natural pauses and streams
-  raw 16 kHz s16le PCM to the local voice server without dropping speech while transcribing.
-- Configurable mic capture mode:
-    * DICTATION_WARM_MIC=1 (default): keeps a low-latency PipeWire stream warm with a 320 ms
-      pre-roll ring buffer for instant (<20 ms) start with no clipped first syllables.
-      Note: keeps the mic active while idle (may keep Bluetooth headsets in HFP call mode).
-    * DICTATION_WARM_MIC=0: opens PipeWire mic capture strictly on demand while active
-      (0% idle mic usage; ~1s PipeWire wake-up on start).
-- Bilingual UTF-8 auto-paste on Wayland/X11 using KDE Klipper / wl-clipboard / xclip plus
-  pure-Python Linux /dev/uinput Ctrl+V injection.
+  supporting R1, L1, L4, R4, L5, R5, DPAD_UP, DPAD_RIGHT, DPAD_LEFT, DPAD_DOWN, or 'none'.
+- Single-button `hybrid` trigger mode (<250 ms tap latches continuous dictation; >=250 ms hold
+  acts as push-to-talk and flushes immediately on release) alongside `toggle` and `hold`.
+- Context-sensitive `cancel_button` (default `R4`): aborts VAD & in-flight ASR before pasting
+  while speaking, or clears the last pasted segment during the 4.0s post-paste window.
+- Steam Deck native trackpad haptics via HID feature report 0x8F (`ID_TRIGGER_HAPTIC_PULSE`).
+- Real-time Silero VAD + audio RMS level meter (`0..8`) with 2.0s muted-mic (0 dB) detection,
+  adaptive short-command segment coalescing, and live cross-chunk punctuation stitching.
+- Active-window terminal detection (`konsole`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `foot`)
+  for automatic `Ctrl+Shift+V` paste and `SIGTSTP`-safe (`Ctrl+Z`-free) segment clearing.
+- Multi-MIME clipboard preservation (`image/png`, `text/uri-list`, `text/plain`) plus a 10-item
+  RAM-backed transcript ring buffer (`paste-last` via HUD `↻ Paste`, voice command, or CLI).
 """
 
 from __future__ import annotations
@@ -85,19 +85,27 @@ CONFIG_FILE = Path(
 )
 
 
-def _load_toml_config(path: Path) -> dict[str, object]:
+def _load_toml_sections(path: Path) -> tuple[dict[str, object], dict[str, str]]:
     if tomllib is None or not path.is_file():
-        return {}
+        return {}, {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         section = data.get("dictation", data)
-        return section if isinstance(section, dict) else {}
+        dict_cfg = section if isinstance(section, dict) else {}
+        raw_vocab = data.get("vocabulary", {})
+        vocab: dict[str, str] = {}
+        if isinstance(raw_vocab, dict):
+            for k, v in raw_vocab.items():
+                ks = str(k).strip()
+                if ks and isinstance(v, str):
+                    vocab[ks] = v
+        return dict_cfg, vocab
     except Exception as exc:
         logger.warning("Failed to parse config %s: %s", path, exc)
-        return {}
+        return {}, {}
 
 
-_CFG = _load_toml_config(CONFIG_FILE)
+_CFG, VOCABULARY_ALIASES = _load_toml_sections(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
@@ -154,17 +162,20 @@ PREVIEW_THREADS = max(1, _cfg_int("DICTATION_PREVIEW_THREADS", "preview_threads"
 VOICE_SERVER_URL = _cfg_str("VOICE_SERVER_URL", "server_url", "http://127.0.0.1:8765")
 DEFAULT_BUTTON = _cfg_str("DICTATION_BUTTON", "button", "L4").upper()
 DEFAULT_PRELOAD_BUTTON = _cfg_str("DICTATION_PRELOAD_BUTTON", "preload_button", "NONE").upper()
-DEFAULT_MODE = _cfg_str("DICTATION_MODE", "mode", "toggle").lower()
+DEFAULT_CANCEL_BUTTON = _cfg_str("DICTATION_CANCEL_BUTTON", "cancel_button", "R4").upper()
+DEFAULT_MODE = _cfg_str("DICTATION_MODE", "mode", "hybrid").lower()
+HYBRID_HOLD_SEC = max(0.10, _cfg_float("DICTATION_HYBRID_HOLD_SEC", "hybrid_hold_seconds", 0.25))
 WARM_MIC = _cfg_bool("DICTATION_WARM_MIC", "warm_mic", True)
 IDLE_MIC_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_IDLE_MIC_CLOSE", "idle_mic_close_seconds", 45.0))
 AUTO_STOP_SILENCE_SEC = max(0.0, _cfg_float("DICTATION_AUTO_STOP_SILENCE", "auto_stop_silence_seconds", 60.0))
 DEAD_MIC_WARN_SEC = max(0.0, _cfg_float("DICTATION_DEAD_MIC_WARN_SEC", "dead_mic_warn_seconds", 2.0))
-HISTORY_MAX_ITEMS = max(1, _cfg_int("DICTATION_HISTORY_SIZE", "history_size", 10))
 RESTORE_CLIPBOARD = _cfg_bool("DICTATION_RESTORE_CLIPBOARD", "restore_clipboard", True)
 PASTE_WITH_SHIFT = _cfg_bool("DICTATION_PASTE_SHIFT", "paste_with_shift", False)
 PASTE_SHORTCUT = _cfg_str("DICTATION_PASTE_SHORTCUT", "paste_shortcut", "auto").strip().lower()
 PLAY_CHIMES = _cfg_bool("DICTATION_CHIMES", "chimes", True)
+ENABLE_HAPTICS = _cfg_bool("DICTATION_HAPTICS", "haptics", True)
 SEND_NOTIFICATIONS = _cfg_bool("DICTATION_NOTIFY", "notify", True)
+HISTORY_MAX_ITEMS = max(1, _cfg_int("DICTATION_HISTORY_SIZE", "history_size", 10))
 MIN_SILENCE_SEC = _cfg_float("DICTATION_MIN_SILENCE", "min_silence", 0.70)
 MIN_SPEECH_SEC = _cfg_float("DICTATION_MIN_SPEECH", "min_speech", 0.15)
 VAD_THRESHOLD = _cfg_float("DICTATION_VAD_THRESHOLD", "vad_threshold", 0.45)
@@ -183,8 +194,47 @@ PREROLL_FRAMES = _cfg_int("DICTATION_PREROLL_FRAMES", "preroll_frames", 15)  # 1
 SAMPLE_RATE = 16000
 WINDOW_SIZE = 512  # 32 ms @ 16 kHz
 
+MAX_BINARY_CLIP_BYTES = 8 * 1024 * 1024
+BINARY_CLIP_MIMES = ("image/png", "image/jpeg", "image/webp", "image/bmp", "text/uri-list")
+
+TERMINAL_WINDOW_CLASSES = frozenset(
+    {
+        "konsole",
+        "org.kde.konsole",
+        "yakuake",
+        "org.kde.yakuake",
+        "kitty",
+        "alacritty",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "foot",
+        "footclient",
+        "xterm",
+        "uxterm",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "org.gnome.terminal",
+        "org.gnome.console",
+        "kgx",
+        "xfce4-terminal",
+        "tilix",
+        "terminator",
+        "sakura",
+        "lxterminal",
+        "qterminal",
+        "rio",
+        "warp",
+        "tabby",
+    }
+)
+
 # Linux kernel drivers/hid/hid-steam.c (ID_CONTROLLER_DECK_STATE: pkt[2]==0x09, pkt[3]==0x40)
 STEAM_DECK_HID_ID = "0003:000028DE:00001205"
+HIDIOCSFEATURE_65 = 0xC0414806  # _IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06, 65)
+ID_TRIGGER_HAPTIC_PULSE = 0x8F
+
 DECK_BUTTON_MAP: dict[str, tuple[int, int]] = {
     "R1": (8, 1 << 2),         # BTN_TR:         byte 8, bit 2 (Right Bumper)
     "L1": (8, 1 << 3),         # BTN_TL:         byte 8, bit 3 (Left Bumper)
@@ -198,6 +248,7 @@ DECK_BUTTON_MAP: dict[str, tuple[int, int]] = {
     "DPAD_DOWN": (9, 1 << 3),  # BTN_DPAD_DOWN:  byte 9, bit 3 (D-Pad Down)
 }
 VALID_BUTTONS = (*DECK_BUTTON_MAP.keys(), "NONE")
+VALID_MODES = ("hybrid", "toggle", "hold")
 
 # Linux input / uinput constants (64-bit little-endian Linux: x86_64 / aarch64)
 EV_SYN = 0x00
@@ -291,7 +342,6 @@ def _spawn_and_reap(cmd: list[str], env: dict[str, str] | None = None) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
-
 def compute_rms_level(samples: np.ndarray) -> tuple[int, bool]:
     """Quantize float32 audio frame energy into 0..8 HUD meter bars and flag exact digital silence."""
     if samples.size == 0:
@@ -310,42 +360,38 @@ def compute_rms_level(samples: np.ndarray) -> tuple[int, bool]:
     return min(8, max(1, int(round(1.0 + norm * 7.0)))), False
 
 
+def build_haptic_feature_report(
+    pad: int = 0,
+    amplitude: int = 1600,
+    period_us: int = 12000,
+    count: int = 1,
+) -> bytes:
+    """Build a 65-byte Valve Steam Deck HID feature report (0x8F ID_TRIGGER_HAPTIC_PULSE)."""
+    buf = bytearray(65)
+    buf[0] = 0x00  # HID report ID
+    buf[1] = ID_TRIGGER_HAPTIC_PULSE
+    buf[2] = 0x07  # payload byte length
+    buf[3] = pad & 0xFF
+    struct.pack_into("<HHH", buf, 4, amplitude & 0xFFFF, period_us & 0xFFFF, count & 0xFFFF)
+    return bytes(buf)
 
-MAX_BINARY_CLIP_BYTES = 8 * 1024 * 1024
-BINARY_CLIP_MIMES = ("image/png", "image/jpeg", "image/webp", "image/bmp", "text/uri-list")
 
-TERMINAL_WINDOW_CLASSES = frozenset(
-    {
-        "konsole",
-        "org.kde.konsole",
-        "yakuake",
-        "org.kde.yakuake",
-        "kitty",
-        "alacritty",
-        "ghostty",
-        "com.mitchellh.ghostty",
-        "wezterm",
-        "org.wezfurlong.wezterm",
-        "foot",
-        "footclient",
-        "xterm",
-        "uxterm",
-        "gnome-terminal",
-        "gnome-terminal-server",
-        "org.gnome.terminal",
-        "org.gnome.console",
-        "kgx",
-        "xfce4-terminal",
-        "tilix",
-        "terminator",
-        "sakura",
-        "lxterminal",
-        "qterminal",
-        "rio",
-        "warp",
-        "tabby",
-    }
-)
+def trigger_deck_haptic(fd: int | None, kind: str = "start", enabled: bool = ENABLE_HAPTICS) -> bool:
+    """Emit a tactile trackpad pulse on an open rw Steam Deck hidraw descriptor."""
+    if not enabled or fd is None or fd < 0:
+        return False
+    if kind == "cancel":
+        report = build_haptic_feature_report(pad=0, amplitude=2200, period_us=18000, count=2)
+    elif kind == "command":
+        report = build_haptic_feature_report(pad=0, amplitude=1700, period_us=9000, count=2)
+    else:
+        report = build_haptic_feature_report(pad=0, amplitude=1500, period_us=10000, count=1)
+    try:
+        buf = bytearray(report)
+        fcntl.ioctl(fd, HIDIOCSFEATURE_65, buf)
+        return True
+    except OSError:
+        return False
 
 
 def is_terminal_window_class(wm_class: str | None) -> bool:
@@ -382,9 +428,18 @@ def _x11_active_wm_class(display: str) -> str | None:
     x11.XInternAtom.argtypes = [c_vp, ctypes.c_char_p, c_i]
     x11.XInternAtom.restype = c_ul
     x11.XGetWindowProperty.argtypes = [
-        c_vp, c_ul, c_ul, c_long, c_long, c_i, c_ul,
-        ctypes.POINTER(c_ul), ctypes.POINTER(c_i), ctypes.POINTER(c_ul),
-        ctypes.POINTER(c_ul), ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
+        c_vp,
+        c_ul,
+        c_ul,
+        c_long,
+        c_long,
+        c_i,
+        c_ul,
+        ctypes.POINTER(c_ul),
+        ctypes.POINTER(c_i),
+        ctypes.POINTER(c_ul),
+        ctypes.POINTER(c_ul),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
     ]
     x11.XGetWindowProperty.restype = c_i
     x11.XFree.argtypes = [c_vp]
@@ -398,12 +453,26 @@ def _x11_active_wm_class(display: str) -> str | None:
         wm_class_atom = x11.XInternAtom(dpy, b"WM_CLASS", 1)
         if not net_active or not wm_class_atom:
             return None
-        actual_type, actual_fmt, nitems, bytes_after = c_ul(), c_i(), c_ul(), c_ul()
+
+        actual_type = c_ul()
+        actual_fmt = c_i()
+        nitems = c_ul()
+        bytes_after = c_ul()
         prop = ctypes.POINTER(ctypes.c_ubyte)()
+
         rc = x11.XGetWindowProperty(
-            dpy, root, net_active, 0, 1, 0, 0,
-            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
-            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+            dpy,
+            root,
+            net_active,
+            0,
+            1,
+            0,
+            0,
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_fmt),
+            ctypes.byref(nitems),
+            ctypes.byref(bytes_after),
+            ctypes.byref(prop),
         )
         if rc != 0 or not prop or nitems.value == 0:
             if prop:
@@ -413,11 +482,21 @@ def _x11_active_wm_class(display: str) -> str | None:
         x11.XFree(prop)
         if not win_id:
             return None
+
         prop2 = ctypes.POINTER(ctypes.c_ubyte)()
         rc2 = x11.XGetWindowProperty(
-            dpy, win_id, wm_class_atom, 0, 64, 0, 0,
-            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
-            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop2),
+            dpy,
+            win_id,
+            wm_class_atom,
+            0,
+            64,
+            0,
+            0,
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_fmt),
+            ctypes.byref(nitems),
+            ctypes.byref(bytes_after),
+            ctypes.byref(prop2),
         )
         if rc2 != 0 or not prop2 or nitems.value == 0:
             if prop2:
@@ -524,18 +603,24 @@ def detect_active_window_class() -> str | None:
         try:
             proc = subprocess.run(
                 [kdotool, "getactivewindow", "getwindowclassname"],
-                capture_output=True, text=True, env=env, timeout=0.25, check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=0.25,
+                check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip()
         except Exception:
             pass
 
+    # Fast zero-fork X11 / XWayland check (on KDE Wayland, native Wayland focus sets _NET_ACTIVE_WINDOW=0)
     if "DISPLAY" in disp_env:
         cls = _x11_active_wm_class(disp_env["DISPLAY"])
         if cls:
             return cls
 
+    # Fallback: KDE KWin supportInformation active client parse (works for native Wayland Konsole on SteamOS)
     qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
     if qdbus and "WAYLAND_DISPLAY" in disp_env:
         env = _dbus_env()
@@ -546,9 +631,14 @@ def detect_active_window_class() -> str | None:
         try:
             proc = subprocess.run(
                 [qdbus, "org.kde.KWin", "/KWin", "org.kde.KWin.supportInformation"],
-                capture_output=True, text=True, env=env, timeout=0.30, check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=0.30,
+                check=False,
             )
             if proc.returncode == 0 and proc.stdout:
+                # KWin dumps each client block with `resourceClass: ...` and `active: true`
                 cur_cls: str | None = None
                 for line in proc.stdout.splitlines():
                     s = line.strip()
@@ -559,6 +649,7 @@ def detect_active_window_class() -> str | None:
                             return cur_cls
         except Exception:
             pass
+
     return None
 
 
@@ -1015,7 +1106,6 @@ def play_chime(chime_files: dict[bool, Path], rising: bool) -> None:
 
 def find_deck_hidraw() -> str | None:
     """Locate the Valve Steam Deck HID input2 interface safely by VID:PID (28DE:1205)."""
-    # Prefer strict sysfs VID:PID matching first so legacy USB Steam Controllers cannot false-match.
     for uevent_path in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
         try:
             text = Path(uevent_path).read_text(encoding="utf-8", errors="ignore")
@@ -1067,6 +1157,7 @@ class CapturedSegment:
     samples: np.ndarray
     gap_sec: float | None = None
     start_sample: int | None = None
+    utterance_gen: int = 0
 
 
 def merge_audio_segments(
@@ -1093,6 +1184,7 @@ def merge_audio_segments(
         samples=merged,
         gap_sec=prev.gap_sec,
         start_sample=prev.start_sample,
+        utterance_gen=nxt.utterance_gen or prev.utterance_gen,
     )
 
 
@@ -1123,11 +1215,7 @@ def stitch_transcript_pair(
     sentence_pause_sec: float = STITCH_SENTENCE_PAUSE_SEC,
     lowercase_continuation: bool = STITCH_LOWERCASE_CONTINUATION,
 ) -> tuple[str, str]:
-    """Remove a spurious mid-sentence period between independently decoded chunks on short pauses.
-
-    Uses pause duration (not capitalization, since every chunk starts capitalized) as the
-    sentence-boundary signal. Preserves explicit '?', '!', '...', ':', ';' and long pauses.
-    """
+    """Remove a spurious mid-sentence period between independently decoded chunks on short pauses."""
     if not prev_text or not next_text:
         return prev_text, next_text
     if gap_sec is None or gap_sec >= sentence_pause_sec:
@@ -1628,7 +1716,6 @@ class StreamingPreviewer:
         if not tokens.is_file():
             return None
 
-        # 1. Streaming Paraformer Bilingual zh-en (INT8 preferred, FP32 fallback)
         para_enc = self.model_dir / "encoder.int8.onnx"
         para_dec = self.model_dir / "decoder.int8.onnx"
         if not (para_enc.is_file() and para_dec.is_file()):
@@ -1644,7 +1731,6 @@ class StreamingPreviewer:
                 decoding_method="greedy_search",
             )
 
-        # 2. Streaming Zipformer Bilingual zh-en fallback
         zip_enc = self.model_dir / "encoder-epoch-99-avg-1.int8.onnx"
         zip_dec = self.model_dir / "decoder-epoch-99-avg-1.int8.onnx"
         zip_join = self.model_dir / "joiner-epoch-99-avg-1.int8.onnx"
@@ -1789,6 +1875,7 @@ class ContinuousDictationDaemon:
         vad_model: Path,
         warm_mic: bool = WARM_MIC,
         preload_button: str = DEFAULT_PRELOAD_BUTTON,
+        cancel_button: str = DEFAULT_CANCEL_BUTTON,
     ) -> None:
         btn = button.upper()
         if btn not in VALID_BUTTONS:
@@ -1796,9 +1883,17 @@ class ContinuousDictationDaemon:
         preload_btn = preload_button.upper()
         if preload_btn not in VALID_BUTTONS:
             raise ValueError(f"Unsupported preload_button {preload_button!r}; choose from {VALID_BUTTONS}")
+        cancel_btn = cancel_button.upper()
+        if cancel_btn not in VALID_BUTTONS:
+            raise ValueError(f"Unsupported cancel_button {cancel_button!r}; choose from {VALID_BUTTONS}")
+        mode_norm = mode.lower()
+        if mode_norm not in VALID_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; choose from {VALID_MODES}")
+
         self.button = btn
         self.preload_button = preload_btn if preload_btn != btn else "NONE"
-        self.mode = mode
+        self.cancel_button = cancel_btn if cancel_btn not in (btn, self.preload_button) else "NONE"
+        self.mode = mode_norm
         self.server_url = server_url.rstrip("/")
         self.vad_model = vad_model
         self.warm_mic = warm_mic
@@ -1810,15 +1905,12 @@ class ContinuousDictationDaemon:
         self.cli_cmd_file = self.runtime_dir / "cli_command"
         self.history_file = self.runtime_dir / "history.json"
         self.last_transcript_file = self.runtime_dir / "last_transcript.txt"
-        self.transcript_history: collections.deque[dict[str, object]] = collections.deque(maxlen=HISTORY_MAX_ITEMS)
-        self._last_rms_level: int = -1
-        self._last_rms_push_ts: float = 0.0
-        self._zero_audio_frames: int = 0
-        self._dead_mic_warned: bool = False
         self.chime_files = prepare_chimes(self.runtime_dir)
         self.zh_converter = build_chinese_converter(CHINESE_VARIANT)
         if self.zh_converter is not None:
             logger.info("Chinese script conversion enabled: %s", CHINESE_VARIANT)
+        self.vocab_aliases: dict[str, str] = dict(VOCABULARY_ALIASES)
+
         self.stop_event = threading.Event()
         self.cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.hud = HudOverlay(
@@ -1839,14 +1931,31 @@ class ContinuousDictationDaemon:
         self._speech_preroll: collections.deque[np.ndarray] = collections.deque(maxlen=8)
         self._in_speech = False
         self._pending_segments = 0
+        self._utterance_gen = 0
         self.flush_requested = False
         self._mic_wake_event = threading.Event()
         self._mic_ready_event = threading.Event()
+        self._cancel_wake_event = threading.Event()
         self._mic_reader_alive = False
         self._last_dictation_end: float = 0.0
         self._last_speech_ts: float = 0.0
         self._last_vad_end_sample: int | None = None
         self._segment_flush_event = threading.Event()
+        self._hid_fd: int | None = None
+        self._hybrid_hold_active = False
+        self._can_clear_until: float = 0.0
+
+        # Live RMS & dead-mic tracking
+        self._last_rms_level: int = -1
+        self._last_rms_push_ts: float = 0.0
+        self._zero_audio_frames: int = 0
+        self._dead_mic_warned: bool = False
+
+        # Transcript history ring buffer & live stitch state
+        self.transcript_history: collections.deque[dict[str, object]] = collections.deque(maxlen=HISTORY_MAX_ITEMS)
+        self._session_last_text: str = ""
+        self._last_pasted_in_terminal: bool = False
+
         self.debug_dump_dir: Path | None = Path(DEBUG_DUMP_DIR).expanduser() if DEBUG_DUMP_DIR else None
         self._debug_seq: int = 0
         self._debug_lock = threading.Lock()
@@ -1855,14 +1964,13 @@ class ContinuousDictationDaemon:
         self.ondemand_thread: threading.Thread | None = None
         self.ondemand_stop = threading.Event()
 
-        self.segment_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=16)
+        self.segment_queue: queue.Queue[CapturedSegment | np.ndarray | None] = queue.Queue(maxsize=16)
         self.kbd = UInputPasteKeyboard()
         self.clipboard = ClipboardBackend()
         self.http = httpx.Client(timeout=60.0)
         self._warmup_http = httpx.Client(timeout=60.0)
         self._restore_timer: threading.Timer | None = None
         self._saved_clip: ClipboardSnapshot | str | None = None
-        self._last_pasted_in_terminal: bool = False
         self._clip_lock = threading.Lock()
         self._last_pasted_len: int = 0
         self._warmup_lock = threading.Lock()
@@ -1885,6 +1993,19 @@ class ContinuousDictationDaemon:
             raise RuntimeError(f"Invalid Silero VAD config for {self.vad_model}")
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
 
+    def _listening_hint(self) -> str:
+        if getattr(self, "_hybrid_hold_active", False) and self.button != "NONE":
+            return f"Hold to speak — release {self.button} to send"
+        cancel_btn = getattr(self, "cancel_button", "NONE")
+        if self.button != "NONE" and cancel_btn != "NONE":
+            return f"Listening... ({self.button} stop · {cancel_btn} cancel)"
+        if self.button != "NONE":
+            return f"Listening... ({self.button} to stop)"
+        return "Listening..."
+
+    def _emit_haptic(self, kind: str) -> None:
+        trigger_deck_haptic(getattr(self, "_hid_fd", None), kind=kind, enabled=ENABLE_HAPTICS)
+
     def _is_terminal_focused(self) -> bool:
         try:
             return is_terminal_window_class(detect_active_window_class())
@@ -1897,18 +2018,6 @@ class ContinuousDictationDaemon:
         if PASTE_SHORTCUT in ("ctrl_v", "false", "0"):
             return False
         return is_terminal
-
-    def _delete_pasted_chars(self, pasted_len: int, in_terminal: bool) -> bool:
-        if pasted_len <= 0 or not self.kbd.available:
-            return False
-        if in_terminal or pasted_len <= 120:
-            self.kbd.send_key("backspace", repeat=min(pasted_len, 1000))
-        else:
-            self.kbd.send_key("z", ctrl=True)
-        return True
-
-    def _listening_hint(self) -> str:
-        return f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
 
     def _record_transcript_history(self, text: str) -> None:
         clean = text.strip()
@@ -1938,7 +2047,7 @@ class ContinuousDictationDaemon:
         except OSError as exc:
             logger.debug("Could not persist runtime transcript history: %s", exc)
 
-    def _enqueue_segment(self, samples: np.ndarray) -> int:
+    def _enqueue_segment(self, samples: CapturedSegment | np.ndarray) -> int:
         """Enqueue an audio segment, evicting the oldest if full. Returns number of evicted items."""
         evicted = 0
         while True:
@@ -2084,6 +2193,7 @@ class ContinuousDictationDaemon:
     def _drain_vad_segments(self) -> None:
         min_samples = int(round(SAMPLE_RATE * MIN_SEGMENT_SEC))
         last_end = getattr(self, "_last_vad_end_sample", None)
+        cur_gen = getattr(self, "_utterance_gen", 0)
         while not self.vad.empty():
             front = self.vad.front
             seg_start = getattr(front, "start", None)
@@ -2101,11 +2211,16 @@ class ContinuousDictationDaemon:
                 self.previewer.reset()
                 self._in_speech = False
                 self._speech_preroll.clear()
-                seg = CapturedSegment(samples=samples, gap_sec=gap_sec, start_sample=seg_start)
+                seg = CapturedSegment(
+                    samples=samples,
+                    gap_sec=gap_sec,
+                    start_sample=seg_start,
+                    utterance_gen=cur_gen,
+                )
                 evicted = self._enqueue_segment(seg)
                 self._pending_segments = max(0, self._pending_segments - evicted) + 1
                 busy_label = last_preview or ("Polishing..." if self.previewer.enabled else "Transcribing...")
-                self.hud.update(visible=True, state="polishing", text=busy_label)
+                self.hud.update(visible=True, state="polishing", text=busy_label, rms=-1)
             else:
                 logger.debug("Discarded short VAD segment (%.3fs < %.3fs)", dur_sec, MIN_SEGMENT_SEC)
                 self._dump_debug_segment(samples, duration_sec=dur_sec, gap_sec=gap_sec, discarded=True)
@@ -2167,8 +2282,7 @@ class ContinuousDictationDaemon:
                     in_speech = self._in_speech
                     pending = self._pending_segments
                 if still_active and was_shown and not in_speech and pending == 0:
-                    hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
-                    self.hud.update(visible=True, state="listening", text="", hint=hint)
+                    self.hud.update(visible=True, state="listening", text="", hint=self._listening_hint())
                 elif show_ready_toast and not still_active and not in_speech and pending == 0:
                     label = "ASR ready" if already else f"ASR ready ({data.get('load_seconds', 0)}s)"
                     self.hud.update(visible=True, state="committed", text=label, auto_clear_sec=1.2)
@@ -2202,6 +2316,14 @@ class ContinuousDictationDaemon:
                 self._speech_preroll.clear()
                 self._last_speech_ts = time.monotonic()
                 self._last_vad_end_sample = None
+                self._session_last_text = ""
+                self._zero_audio_frames = 0
+                self._dead_mic_warned = False
+                self._last_rms_level = -1
+                self._can_clear_until = 0.0
+                cancel_wake = getattr(self, "_cancel_wake_event", None)
+                if cancel_wake is not None:
+                    cancel_wake.clear()
                 flush_ev = getattr(self, "_segment_flush_event", None)
                 if flush_ev is not None:
                     flush_ev.clear()
@@ -2220,26 +2342,52 @@ class ContinuousDictationDaemon:
                 changed = True
         if changed:
             logger.info("Dictation ON")
+            self._emit_haptic("start")
             self._trigger_model_warmup(show_ready_toast=False)
             if (
                 self.warm_mic
                 and getattr(self, "_mic_reader_alive", False)
                 and not self._mic_ready_event.is_set()
             ):
-                self.hud.update(visible=True, state="loading", text="", hint="Waking microphone...")
-                if not self._mic_ready_event.wait(timeout=1.5):
+                self.hud.update(visible=True, state="loading", text="", hint="Waking microphone...", can_clear=False)
+                # Interruptible 50 ms polling so a quick button release or R4 cancel never stalls cmd_queue
+                deadline = time.monotonic() + 1.5
+                stop_ev = getattr(self, "stop_event", None)
+                cancel_wake = getattr(self, "_cancel_wake_event", None)
+                cmd_q = getattr(self, "cmd_queue", None)
+                aborted = False
+                while time.monotonic() < deadline:
+                    if self._mic_ready_event.wait(timeout=0.04):
+                        break
+                    if (
+                        (stop_ev is not None and stop_ev.is_set())
+                        or (cancel_wake is not None and cancel_wake.is_set())
+                        or (cmd_q is not None and not cmd_q.empty())
+                    ):
+                        aborted = True
+                        break
+                if aborted:
+                    return
+                if not self._mic_ready_event.is_set():
                     logger.warning("Timed out waiting for PipeWire mic stream to deliver first audio frame")
+            with self.state_lock:
+                if not self.active:
+                    return
             play_chime(self.chime_files, rising=True)
             self._last_pasted_len = 0
-            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
-            self.hud.update(visible=True, state="listening", text="", hint=hint, can_clear=False)
+            hint = self._listening_hint()
+            self.hud.update(visible=True, state="listening", text="", hint=hint, can_clear=False, can_repaste=False)
             if not self.hud.enabled:
                 notify("Dictation ON", hint)
 
     def stop_dictation(self, reason: str = "manual") -> None:
         changed = False
         thread_to_join: threading.Thread | None = None
+        cancel_wake = getattr(self, "_cancel_wake_event", None)
+        if cancel_wake is not None:
+            cancel_wake.set()
         with self.state_lock:
+            self._hybrid_hold_active = False
             if self.active:
                 self.active = False
                 self._in_speech = False
@@ -2274,6 +2422,59 @@ class ContinuousDictationDaemon:
             if not self.hud.enabled:
                 notify("Dictation OFF", "Paused (idle silence)" if reason == "auto_silence" else "Paused")
 
+    def cancel_dictation(self) -> None:
+        """Non-destructively abort active speech and in-flight ASR without touching clipboard or cursor."""
+        thread_to_join: threading.Thread | None = None
+        cancel_wake = getattr(self, "_cancel_wake_event", None)
+        if cancel_wake is not None:
+            cancel_wake.set()
+        was_busy = False
+        with self.state_lock:
+            self._hybrid_hold_active = False
+            self._utterance_gen = getattr(self, "_utterance_gen", 0) + 1
+            was_busy = self.active or self._pending_segments > 0 or not self.segment_queue.empty()
+            self.active = False
+            self._in_speech = False
+            self._speech_preroll.clear()
+            self._session_last_text = ""
+            self._pending_segments = 0
+            self._last_dictation_end = time.monotonic()
+            flush_ev = getattr(self, "_segment_flush_event", None)
+            if flush_ev is not None:
+                flush_ev.set()
+            self.previewer.set_active(False)
+            if hasattr(self, "vad") and self.vad is not None:
+                self.vad.reset()
+            if not self.warm_mic and self.ondemand_thread is not None:
+                self.ondemand_stop.set()
+                thread_to_join = self.ondemand_thread
+                self.ondemand_thread = None
+
+        while not self.segment_queue.empty():
+            try:
+                peek = self.segment_queue.get_nowait()
+                if peek is None:
+                    self.segment_queue.put_nowait(None)
+                    break
+            except queue.Empty:
+                break
+
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=2.0)
+
+        if was_busy:
+            logger.info("Dictation CANCELLED (dropped audio buffer & pending ASR)")
+            self._emit_haptic("cancel")
+            self.hud.update(
+                visible=True,
+                state="error",
+                text="✕ Cancelled",
+                auto_clear_sec=0.9,
+                can_clear=False,
+                can_repaste=False,
+                rms=-1,
+            )
+
     def toggle_dictation(self) -> None:
         with self.state_lock:
             is_active = self.active
@@ -2281,6 +2482,16 @@ class ContinuousDictationDaemon:
             self.stop_dictation()
         else:
             self.start_dictation()
+
+    def _delete_pasted_chars(self, pasted_len: int, in_terminal: bool) -> bool:
+        """Delete `pasted_len` characters safely, NEVER emitting Ctrl+Z (SIGTSTP) into terminals."""
+        if pasted_len <= 0 or not self.kbd.available:
+            return False
+        if in_terminal or pasted_len <= 120:
+            self.kbd.send_key("backspace", repeat=min(pasted_len, 1000))
+        else:
+            self.kbd.send_key("z", ctrl=True)
+        return True
 
     def clear_last_segment(self) -> None:
         """Delete the last pasted segment from the target app and keep listening cleanly."""
@@ -2296,9 +2507,13 @@ class ContinuousDictationDaemon:
             in_term = getattr(self, "_last_pasted_in_terminal", False)
             self._last_pasted_len = 0
 
+        self._can_clear_until = 0.0
+        self._session_last_text = ""
+
         if pasted_len > 0:
             if self.kbd.available:
-                deleted = self._delete_pasted_chars(pasted_len, in_term or self._is_terminal_focused())
+                eff_terminal = in_term or self._is_terminal_focused()
+                deleted = self._delete_pasted_chars(pasted_len, eff_terminal)
             else:
                 logger.warning("Cannot clear last segment without /dev/uinput")
 
@@ -2312,6 +2527,7 @@ class ContinuousDictationDaemon:
             self._last_speech_ts = time.monotonic()
 
         if deleted:
+            self._emit_haptic("cancel")
             logger.info("HUD Clear pill: deleted last pasted segment")
         if still_active:
             self.hud.update(
@@ -2320,6 +2536,7 @@ class ContinuousDictationDaemon:
                 text="",
                 hint="Cleared — speak again",
                 can_clear=False,
+                can_repaste=False,
             )
         else:
             self.hud.update(
@@ -2328,6 +2545,7 @@ class ContinuousDictationDaemon:
                 text="Cleared last segment",
                 auto_clear_sec=1.0,
                 can_clear=False,
+                can_repaste=False,
             )
 
     def paste_last_transcript(self) -> bool:
@@ -2356,9 +2574,12 @@ class ContinuousDictationDaemon:
             return False
 
         self._paste_text(last_text, record_history=False)
+        self._emit_haptic("command")
         with self.state_lock:
             still_active = self.active
         can_clear = getattr(self, "_last_pasted_len", 0) > 0
+        if can_clear and not still_active:
+            self._can_clear_until = time.monotonic() + HUD_COMMIT_HOLD_SEC
         self.hud.update(
             visible=True,
             state="committed",
@@ -2394,6 +2615,7 @@ class ContinuousDictationDaemon:
         fd = proc.stdout.fileno()
         bytes_per_window = WINDOW_SIZE * 2
         buf = bytearray()
+        flush_on_exit = True
         try:
             while not self.ondemand_stop.is_set() and not self.stop_event.is_set():
                 r, _, _ = select.select([fd], [], [], 0.1)
@@ -2408,16 +2630,21 @@ class ContinuousDictationDaemon:
                     del buf[:bytes_per_window]
                     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     with self.state_lock:
-                        self._feed_active_frame(samples)
+                        if self.active:
+                            self._feed_active_frame(samples)
+                        else:
+                            flush_on_exit = False
+                            break
         finally:
             try:
                 proc.terminate()
                 proc.wait(timeout=2.0)
             except Exception:
                 proc.kill()
-            with self.state_lock:
-                self.vad.flush()
-                self._drain_vad_segments()
+            if flush_on_exit:
+                with self.state_lock:
+                    self.vad.flush()
+                    self._drain_vad_segments()
 
     def _warm_audio_reader_loop(self) -> None:
         self._mic_reader_alive = True
@@ -2522,9 +2749,12 @@ class ContinuousDictationDaemon:
             self.clipboard.restore(saved)
 
     def _run_single_voice_action(self, action: voice_commands.VoiceAction) -> bool:
-        """Execute one VoiceAction. Returns True if dictation stop was requested."""
+        """Execute one VoiceAction. Returns True if dictation stop/cancel was requested."""
         if action.kind == "stop_dictation":
             self.cmd_queue.put("stop")
+            return True
+        if action.kind == "cancel_dictation":
+            self.cmd_queue.put("cancel")
             return True
         if action.kind == "paste_last":
             self.paste_last_transcript()
@@ -2532,6 +2762,7 @@ class ContinuousDictationDaemon:
         if not self.kbd.available:
             logger.warning("Cannot execute voice command %r without /dev/uinput", action.label)
             return False
+        self._session_last_text = ""
         if action.kind == "key":
             if action.ctrl and action.key in ("c", "x"):
                 with self._clip_lock:
@@ -2578,11 +2809,11 @@ class ContinuousDictationDaemon:
         labels = [convert_chinese(a.label, self.zh_converter) for a in actions]
         summary = " → ".join(labels)
         logger.info("Voice command: %s", summary)
+        self._emit_haptic("command")
 
         stopped = False
         for idx, action in enumerate(actions):
             if idx > 0:
-                # Short inter-step delay so target apps finish Ctrl+C / Ctrl+A before the next keystroke
                 time.sleep(0.045)
             if self._run_single_voice_action(action):
                 stopped = True
@@ -2603,11 +2834,23 @@ class ContinuousDictationDaemon:
                 can_clear=getattr(self, "_last_pasted_len", 0) > 0,
             )
 
-    def _paste_text(self, text: str, *, record_history: bool = True) -> None:
+    def _paste_text(
+        self,
+        text: str,
+        *,
+        record_history: bool = True,
+        leading_backspaces: int = 0,
+    ) -> None:
         is_pure_punct = bool(text) and all(
             unicodedata.category(ch).startswith("P") or ch in "\n\r\t" for ch in text
         )
         out_text = text if is_pure_punct else (text + (" " if _needs_trailing_space(text) else ""))
+        if record_history:
+            self._record_transcript_history(text)
+
+        is_term = self._is_terminal_focused()
+        use_shift = self._resolve_paste_shift(is_term)
+
         with self._clip_lock:
             if self._restore_timer is not None:
                 self._restore_timer.cancel()
@@ -2623,11 +2866,11 @@ class ContinuousDictationDaemon:
             logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
             return
 
+        if leading_backspaces > 0:
+            self.kbd.send_key("backspace", repeat=leading_backspaces)
+            time.sleep(0.015)
+
         time.sleep(0.03)
-        if record_history:
-            self._record_transcript_history(text)
-        is_term = self._is_terminal_focused()
-        use_shift = self._resolve_paste_shift(is_term)
         try:
             self.kbd.send_paste(with_shift=use_shift)
             with self._clip_lock:
@@ -2650,7 +2893,8 @@ class ContinuousDictationDaemon:
     ) -> tuple[CapturedSegment, CapturedSegment | np.ndarray | None, bool]:
         """Optionally merge back-to-back short-gap segments before ASR.
 
-        Returns (segment_to_transcribe, deferred_next_item, saw_shutdown_sentinel).
+        Uses a shorter merge wait for sub-1.4s command-sized clips so voice commands
+        fire snappily while multi-clause prose segments still coalesce smoothly.
         """
         if not STITCH_SEGMENTS:
             return first, None, False
@@ -2713,10 +2957,19 @@ class ContinuousDictationDaemon:
                     continue
             if item is None:
                 break
-            seg = item if isinstance(item, CapturedSegment) else CapturedSegment(samples=item)
+            seg = (
+                item
+                if isinstance(item, CapturedSegment)
+                else CapturedSegment(samples=item, utterance_gen=getattr(self, "_utterance_gen", 0))
+            )
+            if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                continue
             seg, deferred_item, saw_sentinel = self._coalesce_segments(seg)
             if saw_sentinel:
                 shutdown_after = True
+            if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                continue
+
             samples = seg.samples
             dur_sec = len(samples) / float(SAMPLE_RATE)
             if SEGMENT_PAD_MS > 0:
@@ -2738,6 +2991,9 @@ class ContinuousDictationDaemon:
                     **post_kwargs,
                 )
                 resp.raise_for_status()
+                # Discard result if R4 / cancel_dictation occurred while HTTP request was in flight
+                if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                    continue
                 data = resp.json()
                 raw_text = (data.get("text") or "").strip()
                 if raw_text:
@@ -2775,6 +3031,7 @@ class ContinuousDictationDaemon:
                     )
                     logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
                     self._paste_text(text)
+
                     with self.state_lock:
                         self._pending_segments = max(0, self._pending_segments - 1)
                         self._last_speech_ts = time.monotonic()
@@ -2784,6 +3041,7 @@ class ContinuousDictationDaemon:
                         can_clear = getattr(self, "_last_pasted_len", 0) > 0
                         has_hist = bool(getattr(self, "transcript_history", None))
                         if still_active:
+                            self._can_clear_until = time.monotonic() + 30.0 if can_clear else 0.0
                             self.hud.update(
                                 visible=True,
                                 state="committed",
@@ -2792,11 +3050,13 @@ class ContinuousDictationDaemon:
                                 can_repaste=has_hist,
                             )
                         else:
+                            hold_sec = HUD_COMMIT_HOLD_SEC if (can_clear or has_hist) else 1.2
+                            self._can_clear_until = (time.monotonic() + hold_sec) if can_clear else 0.0
                             self.hud.update(
                                 visible=True,
                                 state="committed",
                                 text=text,
-                                auto_clear_sec=HUD_COMMIT_HOLD_SEC if (can_clear or has_hist) else 1.2,
+                                auto_clear_sec=hold_sec,
                                 can_clear=can_clear,
                                 can_repaste=has_hist,
                             )
@@ -2817,8 +3077,7 @@ class ContinuousDictationDaemon:
                         pending = self._pending_segments
                     if not in_speech and pending == 0:
                         if still_active:
-                            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
-                            self.hud.update(visible=True, state="listening", text="", hint=hint)
+                            self.hud.update(visible=True, state="listening", text="", hint=self._listening_hint())
                         else:
                             self.hud.update(visible=False, state="idle", text="", hint="")
             except Exception as exc:
@@ -2829,39 +3088,82 @@ class ContinuousDictationDaemon:
                 if not self.hud.enabled:
                     notify("Dictation Error", f"Voice server error: {exc}")
 
+    def _on_cancel_button_press(self) -> None:
+        """Context-sensitive R4 escape: abort active speech before paste, or clear last pasted text."""
+        with self.state_lock:
+            is_busy = self.active or self._pending_segments > 0 or not self.segment_queue.empty()
+        if is_busy:
+            self.cmd_queue.put("cancel")
+        elif getattr(self, "_last_pasted_len", 0) > 0 and time.monotonic() <= getattr(self, "_can_clear_until", 0.0):
+            self.cmd_queue.put("clear_last")
+
     def _hid_watcher_loop(self) -> None:
-        if self.button == "NONE" and self.preload_button == "NONE":
-            logger.info("Hardware HID trigger disabled (--button none); listening for SIGUSR1/SIGUSR2")
+        cancel_btn = getattr(self, "cancel_button", "NONE")
+        if self.button == "NONE" and self.preload_button == "NONE" and cancel_btn == "NONE":
+            logger.info("Hardware HID trigger disabled (--button none); listening for SIGUSR1/SIGUSR2/SIGURG")
             return
 
         was_pressed = False
         preload_was_pressed = False
+        cancel_was_pressed = False
         last_toggle_ts = 0.0
         last_preload_ts = 0.0
+        last_cancel_ts = 0.0
+        hybrid_press_ts: float | None = None
+        hybrid_started_from_idle = False
+        hybrid_hint_promoted = False
 
         while not self.stop_event.is_set():
             dev_path = find_deck_hidraw()
             if not dev_path:
                 time.sleep(2.0)
                 continue
+            fd: int | None = None
             try:
-                fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
+                except OSError:
+                    fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
             except OSError as exc:
                 logger.warning("Cannot open %s: %s", dev_path, exc)
                 time.sleep(2.0)
                 continue
 
-            extra = f" + preload={self.preload_button}" if self.preload_button != "NONE" else ""
-            logger.info("Watching Steam Deck %s on %s (mode=%s%s)", self.button, dev_path, self.mode, extra)
+            self._hid_fd = fd
+            extras = []
+            if cancel_btn != "NONE":
+                extras.append(f"cancel={cancel_btn}")
+            if self.preload_button != "NONE":
+                extras.append(f"preload={self.preload_button}")
+            extra_str = (" + " + ", ".join(extras)) if extras else ""
+            logger.info("Watching Steam Deck %s on %s (mode=%s%s)", self.button, dev_path, self.mode, extra_str)
             try:
                 while not self.stop_event.is_set():
-                    r, _, _ = select.select([fd], [], [], 0.25)
+                    r, _, _ = select.select([fd], [], [], 0.05 if hybrid_press_ts is not None else 0.25)
+                    now = time.monotonic()
+
+                    # Promote hybrid press into push-to-talk hold hint once held >= HYBRID_HOLD_SEC
+                    if (
+                        self.mode == "hybrid"
+                        and hybrid_press_ts is not None
+                        and hybrid_started_from_idle
+                        and not hybrid_hint_promoted
+                        and (now - hybrid_press_ts) >= HYBRID_HOLD_SEC
+                    ):
+                        hybrid_hint_promoted = True
+                        with self.state_lock:
+                            self._hybrid_hold_active = True
+                            can_update_hint = self.active and not self._in_speech and self._pending_segments == 0
+                        if can_update_hint:
+                            self.hud.update(visible=True, state="listening", text="", hint=self._listening_hint())
+
                     if not r:
                         continue
                     pkt = os.read(fd, 64)
                     if not pkt:
                         break
                     now = time.monotonic()
+
                     if self.button != "NONE":
                         pressed = decode_deck_button(pkt, self.button)
                         if pressed is not None:
@@ -2869,12 +3171,48 @@ class ContinuousDictationDaemon:
                                 if pressed and not was_pressed and (now - last_toggle_ts) > 0.35:
                                     last_toggle_ts = now
                                     self.cmd_queue.put("toggle")
-                            else:
+                            elif self.mode == "hold":
                                 if pressed and not was_pressed:
                                     self.cmd_queue.put("start")
                                 elif not pressed and was_pressed:
                                     self.cmd_queue.put("stop")
+                            else:  # "hybrid": <250ms tap latches continuous; >=250ms hold commits on release
+                                if pressed and not was_pressed:
+                                    with self.state_lock:
+                                        currently_active = self.active
+                                    if not currently_active and (now - last_toggle_ts) > 0.20:
+                                        hybrid_press_ts = now
+                                        hybrid_started_from_idle = True
+                                        hybrid_hint_promoted = False
+                                        self.cmd_queue.put("start")
+                                    elif currently_active and (now - last_toggle_ts) > 0.20:
+                                        last_toggle_ts = now
+                                        hybrid_press_ts = None
+                                        hybrid_started_from_idle = False
+                                        hybrid_hint_promoted = False
+                                        self.cmd_queue.put("stop")
+                                elif not pressed and was_pressed:
+                                    if hybrid_started_from_idle and hybrid_press_ts is not None:
+                                        held_for = now - hybrid_press_ts
+                                        if held_for >= HYBRID_HOLD_SEC:
+                                            last_toggle_ts = now
+                                            self.cmd_queue.put("stop")
+                                    hybrid_press_ts = None
+                                    hybrid_started_from_idle = False
+                                    hybrid_hint_promoted = False
                             was_pressed = pressed
+
+                    if cancel_btn != "NONE":
+                        c_pressed = decode_deck_button(pkt, cancel_btn)
+                        if c_pressed is not None:
+                            if c_pressed and not cancel_was_pressed and (now - last_cancel_ts) > 0.25:
+                                last_cancel_ts = now
+                                hybrid_press_ts = None
+                                hybrid_started_from_idle = False
+                                hybrid_hint_promoted = False
+                                self._on_cancel_button_press()
+                            cancel_was_pressed = c_pressed
+
                     if self.preload_button != "NONE":
                         p_pressed = decode_deck_button(pkt, self.preload_button)
                         if p_pressed is not None:
@@ -2886,10 +3224,17 @@ class ContinuousDictationDaemon:
                 logger.warning("HID read error (%s); reconnecting...", exc)
                 time.sleep(1.0)
             finally:
-                if self.mode == "hold" and was_pressed:
+                self._hid_fd = None
+                if (self.mode == "hold" and was_pressed) or (
+                    self.mode == "hybrid" and was_pressed and hybrid_hint_promoted
+                ):
                     self.cmd_queue.put("stop")
                 was_pressed = False
                 preload_was_pressed = False
+                cancel_was_pressed = False
+                hybrid_press_ts = None
+                hybrid_started_from_idle = False
+                hybrid_hint_promoted = False
                 try:
                     os.close(fd)
                 except OSError:
@@ -2917,13 +3262,17 @@ class ContinuousDictationDaemon:
             return
         if action in ("paste_last", "paste-last", "repaste"):
             self.paste_last_transcript()
+        elif action == "cancel":
+            self.cancel_dictation()
         elif action == "clear_last":
             self.clear_last_segment()
         elif action in ("toggle", "start", "stop", "preload"):
             self.cmd_queue.put(action)
 
     def _check_auto_stop_silence(self) -> None:
-        if self.auto_stop_silence_sec <= 0 or self.mode != "toggle":
+        if self.auto_stop_silence_sec <= 0 or self.mode not in ("toggle", "hybrid"):
+            return
+        if getattr(self, "_hybrid_hold_active", False):
             return
         should_stop = False
         with self.state_lock:
@@ -2968,9 +3317,10 @@ class ContinuousDictationDaemon:
         signal.signal(signal.SIGINT, self._handle_signal)
 
         logger.info(
-            "Ready | trigger=%s (%s) + SIGUSR1 | warm_mic=%s | server=%s | pid=%s",
+            "Ready | trigger=%s (%s, cancel=%s) + SIGUSR1 | warm_mic=%s | server=%s | pid=%s",
             self.button,
             self.mode,
+            self.cancel_button,
             self.warm_mic,
             self.server_url,
             self.pid_file,
@@ -2989,6 +3339,8 @@ class ContinuousDictationDaemon:
                     self.start_dictation()
                 elif cmd == "stop":
                     self.stop_dictation()
+                elif cmd == "cancel":
+                    self.cancel_dictation()
                 elif cmd == "preload":
                     self._trigger_model_warmup(show_ready_toast=True)
                 elif cmd == "clear_last":
@@ -3002,6 +3354,7 @@ class ContinuousDictationDaemon:
         finally:
             self.stop_event.set()
             self._mic_wake_event.set()
+            self._cancel_wake_event.set()
             self.stop_dictation()
 
             with self._clip_lock:
@@ -3013,7 +3366,6 @@ class ContinuousDictationDaemon:
                 audio_thread.join(timeout=3.0)
             hid_thread.join(timeout=2.0)
 
-            # Unblock worker cleanly even if queue was full
             while not self.segment_queue.empty():
                 try:
                     self.segment_queue.get_nowait()
@@ -3143,20 +3495,27 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--button", default=DEFAULT_BUTTON, type=str.upper, choices=VALID_BUTTONS)
     parser.add_argument(
+        "--cancel-button",
+        default=DEFAULT_CANCEL_BUTTON,
+        type=str.upper,
+        choices=VALID_BUTTONS,
+        help="Context-sensitive button to abort active speech before paste or clear last pasted segment",
+    )
+    parser.add_argument(
         "--preload-button",
         default=DEFAULT_PRELOAD_BUTTON,
         type=str.upper,
         choices=VALID_BUTTONS,
         help="Optional dedicated button to hot-load the ASR model without starting dictation",
     )
-    parser.add_argument("--mode", default=DEFAULT_MODE, choices=("toggle", "hold"))
+    parser.add_argument("--mode", default=DEFAULT_MODE, choices=VALID_MODES)
     parser.add_argument("--server-url", default=VOICE_SERVER_URL)
     parser.add_argument("--vad-model", type=Path, default=VAD_MODEL_PATH)
     parser.add_argument(
         "--warm-mic",
         action=argparse.BooleanOptionalAction,
         default=WARM_MIC,
-        help="Keep low-latency PipeWire mic stream warm with 320 ms pre-roll for instant actuation",
+        help="Keep low-latency PipeWire mic stream warm with 480 ms pre-roll for instant actuation",
     )
     parser.add_argument("--test-buttons", type=float, default=0.0, help="Monitor Steam Deck buttons for N seconds")
     parser.add_argument("--test-vad", type=Path, default=None, help="Run offline Silero VAD + ASR test on a 16 kHz WAV")
@@ -3176,6 +3535,7 @@ def main() -> None:
         vad_model=args.vad_model,
         warm_mic=args.warm_mic,
         preload_button=args.preload_button,
+        cancel_button=args.cancel_button,
     )
     daemon.run()
 

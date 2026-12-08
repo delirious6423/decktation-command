@@ -1275,6 +1275,8 @@ class TestVoiceCommands(unittest.TestCase):
         self.assertEqual(voice_commands.parse_voice_command("paste last").kind, "paste_last")
         self.assertEqual(voice_commands.parse_voice_command("重貼上一句。").kind, "paste_last")
         self.assertEqual(voice_commands.parse_voice_command("贴上刚才那句").kind, "paste_last")
+        self.assertEqual(voice_commands.parse_voice_command("cancel dictation").kind, "cancel_dictation")
+        self.assertEqual(voice_commands.parse_voice_command("取消聽寫").kind, "cancel_dictation")
 
         # WaylandHud padded hit region + repaste button click
         padded = wayland_hud.pad_hit_rect((100, 10, 80, 38), slop=4, max_w=960, max_h=224)
@@ -1338,6 +1340,122 @@ class TestVoiceCommands(unittest.TestCase):
                 self.assertEqual(pasted_texts, ["four "])
             daemon.hud.close()
 
+    def test_cancel_dictation_drops_inflight_asr_and_r4_context_routing(self) -> None:
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon._segment_flush_event = threading.Event()
+            daemon._cancel_wake_event = threading.Event()
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=8)
+            daemon.active = True
+            daemon.warm_mic = True
+            daemon.ondemand_thread = None
+            daemon.ondemand_stop = threading.Event()
+            daemon._in_speech = True
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._pending_segments = 1
+            daemon._utterance_gen = 1
+            daemon._last_pasted_len = 0
+            daemon._can_clear_until = 0.0
+            daemon.zh_converter = None
+            daemon.vocab_aliases = {}
+            daemon.button = "L4"
+            daemon.cancel_button = "R4"
+            daemon.vad = SimpleNamespace(reset=lambda: None)
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=True)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+            daemon.server_url = "http://test"
+
+            pasted: list[str] = []
+            daemon._paste_text = lambda txt, **_kw: pasted.append(txt)  # type: ignore[method-assign]
+
+            def cancel_during_http(*_a, **_kw):
+                # User hits R4 while HTTP /pcm16 request is in flight!
+                daemon.cancel_dictation()
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"text": "should never be pasted", "latency_ms": 40.0, "rtf": 0.1},
+                )
+
+            daemon.http = SimpleNamespace(post=cancel_during_http)
+            daemon.segment_queue.put(
+                dictation_daemon.CapturedSegment(samples=np.ones(4000, dtype=np.float32), utterance_gen=1)
+            )
+            daemon.segment_queue.put(None)
+            daemon._transcribe_worker()
+            self.assertEqual(pasted, [])
+            self.assertFalse(daemon.active)
+
+            # Context-sensitive R4 routing:
+            # 1) Idle outside clear window -> complete no-op
+            daemon._on_cancel_button_press()
+            self.assertTrue(daemon.cmd_queue.empty())
+            # 2) Idle inside post-paste clear window -> clear_last
+            daemon._last_pasted_len = 10
+            daemon._can_clear_until = time.monotonic() + 3.0
+            daemon._on_cancel_button_press()
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "clear_last")
+            # 3) Active speech -> cancel
+            daemon.active = True
+            daemon._on_cancel_button_press()
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "cancel")
+            daemon.hud.close()
+
+    def test_interruptible_cold_mic_wake_and_fast_short_command_coalesce(self) -> None:
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.state_lock = threading.Lock()
+            daemon.stop_event = threading.Event()
+            daemon._cancel_wake_event = threading.Event()
+            daemon._segment_flush_event = threading.Event()
+            daemon._mic_wake_event = threading.Event()
+            daemon._mic_ready_event = threading.Event()
+            daemon._mic_reader_alive = True
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+            daemon.active = False
+            daemon.warm_mic = True
+            daemon.button = "L4"
+            daemon.cancel_button = "R4"
+            daemon._in_speech = False
+            daemon._speech_preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon.preroll = dictation_daemon.collections.deque(maxlen=4)
+            daemon._pending_segments = 0
+            daemon.chime_files = {}
+            daemon.vad = SimpleNamespace(reset=lambda: None)
+            daemon.hud = dictation_daemon.HudOverlay(Path(tmp), enabled=False)
+            daemon.previewer = dictation_daemon.StreamingPreviewer(Path(tmp), daemon.hud, enabled=False)
+            daemon._trigger_model_warmup = lambda **_kw: None  # type: ignore[method-assign]
+
+            # Queueing "stop" 60 ms into a cold-mic wake interrupts start_dictation() immediately with zero chime
+            chimes: list[bool] = []
+
+            def enqueue_stop_soon() -> None:
+                time.sleep(0.06)
+                daemon.cmd_queue.put("stop")
+
+            t0 = time.monotonic()
+            threading.Thread(target=enqueue_stop_soon, daemon=True).start()
+            with patch.object(dictation_daemon, "play_chime", side_effect=lambda *_a, **kw: chimes.append(kw["rising"])):
+                daemon.start_dictation()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.45)
+            self.assertEqual(chimes, [])
+
+            daemon.hud.close()
+
     def test_rms_level_quantization_dead_mic_warning_and_haptic_report(self) -> None:
         import json
         import tempfile
@@ -1349,6 +1467,11 @@ class TestVoiceCommands(unittest.TestCase):
         self.assertFalse(zero_loud)
         self.assertGreaterEqual(lvl_loud, 7)
 
+        pkt = dictation_daemon.build_haptic_feature_report(pad=0, amplitude=1500, period_us=10000, count=2)
+        self.assertEqual(len(pkt), 65)
+        self.assertEqual(pkt[1], 0x8F)
+        self.assertEqual(pkt[2], 0x07)
+
         with tempfile.TemporaryDirectory() as tmp:
             daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
             daemon._in_speech = False
@@ -1358,6 +1481,7 @@ class TestVoiceCommands(unittest.TestCase):
             daemon._last_rms_level = -1
             daemon._last_rms_push_ts = 0.0
             daemon.button = "L4"
+            daemon.cancel_button = "R4"
             daemon.vad = SimpleNamespace(
                 accept_waveform=lambda _s: None,
                 is_speech_detected=lambda: False,
@@ -1374,6 +1498,43 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertIn("0 dB", state["hint"])
             self.assertEqual(state["rms"], 0)
             daemon.hud.close()
+
+    def test_cli_paste_last_cancel_and_history_ipc(self) -> None:
+        import argparse
+        import io
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "deckvox"
+            rt.mkdir(mode=0o700)
+            (rt / "history.json").write_text(
+                json.dumps([{"ts": "2026-12-08T14:55:00", "text": "hello deckvox"}]),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False):
+                out = io.StringIO()
+                with patch("sys.stdout", out):
+                    voice_cli.cmd_history(argparse.Namespace(json=False))
+                self.assertIn("hello deckvox", out.getvalue())
+
+                # Verify daemon _dispatch_cli_command_file routes paste_last and cancel
+                daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+                daemon.cli_cmd_file = rt / "cli_command"
+                called: list[str] = []
+                daemon.paste_last_transcript = lambda: (called.append("paste_last"), True)[1]  # type: ignore[method-assign]
+                daemon.cancel_dictation = lambda: called.append("cancel")  # type: ignore[method-assign]
+
+                daemon.cli_cmd_file.write_text("paste_last\n", encoding="utf-8")
+                daemon._dispatch_cli_command_file()
+                daemon.cli_cmd_file.write_text("cancel\n", encoding="utf-8")
+                daemon._dispatch_cli_command_file()
+                self.assertEqual(called, ["paste_last", "cancel"])
+                self.assertFalse(daemon.cli_cmd_file.exists())
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class VoiceAction:
-    kind: str  # "key" | "delete_last" | "clear_all" | "copy_all" | "delete_line" | "paste_last" | "stop_dictation"
+    kind: str  # "key" | "delete_last" | "clear_all" | "copy_all" | "delete_line" | "paste_last" | "cancel_dictation" | "stop_dictation"
     label: str
     key: str = ""
     ctrl: bool = False
@@ -394,6 +394,10 @@ STANDALONE_COMMANDS: dict[str, VoiceAction] = {
     "暫停聽寫": VoiceAction("stop_dictation", "⏹ 暫停聽寫"),
     "關閉聽寫": VoiceAction("stop_dictation", "⏹ 關閉聽寫"),
     "停止語音": VoiceAction("stop_dictation", "⏹ 停止聽寫"),
+    "cancel dictation": VoiceAction("cancel_dictation", "✕ Cancelled"),
+    "abort dictation": VoiceAction("cancel_dictation", "✕ Cancelled"),
+    "取消听写": VoiceAction("cancel_dictation", "✕ 取消听写"),
+    "取消聽寫": VoiceAction("cancel_dictation", "✕ 取消聽寫"),
 }
 
 # Chain-only actions (usable inside multi-step chains like "全選、複製、移到結尾、換行、貼上" without touching clipboard)
