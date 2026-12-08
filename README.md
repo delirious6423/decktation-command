@@ -12,7 +12,7 @@
 - **Single-Button `hybrid` Trigger + Context-Sensitive `R4` Escape:**
   - **`mode = "hybrid"` (default):** Quick `L4` tap (`<250 ms`) latches hands-free continuous dictation; holding `L4` (`≥250 ms`) switches to push-to-talk and flushes immediately on release.
   - **`cancel_button = "R4"` (default):** Pressing `R4` while speaking or transcribing aborts VAD and discards in-flight ASR *before* pasting; pressing `R4` during the `4.0s` post-paste toast clears the last pasted segment hands-free (and does nothing when idle so stock `R4`=`Page Up` works normally).
-- **Window-Aware Terminal `Ctrl+Shift+V` & `SIGTSTP`-Safe Clear:** Automatically detects focused terminals (`konsole`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `foot`) across KDE Wayland and X11/XWayland to dispatch `Ctrl+Shift+V` for paste and prevent `✕ Clear` / `"scratch that"` from ever sending `Ctrl+Z` (`SIGTSTP`) into a running terminal job.
+- **Window-Aware Terminal `Ctrl+Shift+V` & `SIGTSTP`-Safe Clear:** Automatically detects focused terminals (`konsole`, `yakuake`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `foot`, `xterm`, etc.) across KDE Wayland (`kdotool` or KWin Scripting D-Bus on Plasma 5/6) and X11/XWayland (zero-fork `libX11`) to dispatch `Ctrl+Shift+V` for paste and prevent `✕ Clear` / `"scratch that"` from ever sending `Ctrl+Z` (`SIGTSTP`) into a running terminal job.
 - **Screenshot-Safe Multi-MIME Clipboard + 10-Item `paste-last` Ring Buffer:** Snapshots and restores binary `image/png` screenshots (up to 8 MB) as well as plain text, while retaining the last 10 transcripts in RAM-backed `$XDG_RUNTIME_DIR/deckvox/history.json` (`0600`, zero SSD writes).
 - **Adaptive Short-Command Coalescing, Live Punctuation Stitching & `[vocabulary]` Aliases:** Fast-paths sub-`1.4s` voice commands (`0.10s` stitch wait vs. `0.35s` for prose), strips spurious mid-sentence periods live across consecutive chunks, and applies deterministic `[vocabulary]` post-ASR replacements.
 
@@ -24,7 +24,7 @@
 
 ## Requirements
 - Python `>=3.10` (3.12 recommended; [`uv`](https://docs.astral.sh/uv/) makes setup automatic)
-- System tools (already present on SteamOS Desktop Mode): `pipewire` (`pw-record`, `pw-play`), `ffmpeg`, and a clipboard tool (`wl-copy`/`wl-paste`, KDE `dbus-send`/`qdbus6`, or `xclip`/`xsel`)
+- System tools (already present on SteamOS Desktop Mode): `pipewire` (`pw-record`, `pw-play`), `ffmpeg`, a clipboard tool (`wl-copy`/`wl-paste`, KDE `dbus-send`/`qdbus6`, or `xclip`/`xsel`), and `qdbus6`/`journalctl` (or `kdotool`) for native KDE Wayland terminal detection
 - Access to `/dev/uinput` for auto-paste and `/dev/hidraw*` for Steam Deck hardware buttons & haptics (already granted to `deck` on SteamOS).
 
 ## Quick Start
@@ -135,8 +135,17 @@ debug_dump_dir = ""           # opt-in directory to save VAD WAVs + segments.jso
 .venv/bin/deckvox-daemon --test-vad clip.wav
 
 # Run unit tests (no model downloads required)
+.venv/bin/python -m unittest discover -s tests -v
+# or, if pytest is installed:
 pytest -v
 ```
+
+## Upgrading
+```bash
+git pull --ff-only
+systemctl --user restart deckvox-server.service deckvox-daemon.service
+```
+See [CHANGELOG.md](CHANGELOG.md) for release notes and default changes (in `v0.3.0`, `mode = "hybrid"` and `hud_position = "top"` are now enabled by default unless overridden in `~/.config/deckvox/config.toml`).
 
 ## License
 Code is licensed under the [Apache License 2.0](LICENSE). Downloaded open-weight models and runtimes remain under their upstream licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
