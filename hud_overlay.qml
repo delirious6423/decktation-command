@@ -9,11 +9,15 @@ Window {
     flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
 
     width: Math.min(960, Math.max(300, contentRow.implicitWidth + 44))
-    height: Math.max(54, Math.min(220, contentRow.implicitHeight + 28))
+    height: Math.max(56, Math.min(220, contentRow.implicitHeight + 28))
 
+    property string hudPosition: "top"    // "top" | "bottom"
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
-    LayerShell.Window.anchors: LayerShell.Window.AnchorBottom
-    LayerShell.Window.margins.bottom: 34
+    LayerShell.Window.anchors: hudPosition === "bottom"
+        ? LayerShell.Window.AnchorBottom
+        : LayerShell.Window.AnchorTop
+    LayerShell.Window.margins.top: hudPosition === "top" ? 32 : 0
+    LayerShell.Window.margins.bottom: hudPosition === "bottom" ? 56 : 0
     LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
     LayerShell.Window.activateOnShow: false
     LayerShell.Window.exclusionZone: -1
@@ -25,6 +29,8 @@ Window {
     property string hudText: ""
     property string hudHint: ""
     property bool hudCanClear: false
+    property bool hudCanRepaste: false
+    property int hudRms: -1               // -1 = omitted, 0..8 = live audio RMS bucket
     property string lastRawJson: ""
     property string stateFileUrl: Qt.application.arguments.length > 1
         ? ("file://" + Qt.application.arguments[Qt.application.arguments.length - 1])
@@ -50,8 +56,14 @@ Window {
         return "LIVE"
     }
 
+    function barHeight(barIdx) {
+        var weights = [0.55, 0.90, 1.0, 0.72]
+        var lvl = Math.max(0, Math.min(8, root.hudRms)) / 8.0
+        var scaled = Math.min(1.0, lvl * weights[barIdx] * 1.15)
+        return Math.round(5 + scaled * 17)
+    }
+
     Timer {
-        // Adaptive polling: responsive 50 ms when visible, power-saving 250 ms when hidden
         interval: root.hudVisible ? 50 : 250
         running: stateFileUrl.length > 0
         repeat: true
@@ -71,6 +83,11 @@ Window {
                         root.hudText = data.text || ""
                         root.hudHint = data.hint || ""
                         root.hudCanClear = !!data.can_clear
+                        root.hudCanRepaste = !!data.can_repaste
+                        root.hudRms = (typeof data.rms === "number") ? data.rms : -1
+                        if (data.position === "top" || data.position === "bottom") {
+                            root.hudPosition = data.position
+                        }
                     } catch (e) {
                         // Ignore transient read error
                     }
@@ -95,31 +112,56 @@ Window {
         RowLayout {
             id: contentRow
             anchors.centerIn: parent
-            width: Math.min(876, implicitWidth)
+            width: Math.min(896, implicitWidth)
             spacing: 12
 
-            Rectangle {
-                id: dot
-                Layout.preferredWidth: 11
-                Layout.preferredHeight: 11
+            Item {
+                Layout.preferredWidth: (root.hudRms >= 0 && (root.hudState === "listening" || root.hudState === "speaking")) ? 19 : 11
+                Layout.preferredHeight: 22
                 Layout.alignment: Qt.AlignVCenter
-                radius: 6
-                color: root.accentColor()
 
-                SequentialAnimation on opacity {
-                    id: pulseAnim
-                    running: root.hudVisible && (
-                        root.hudState === "loading"
-                        || root.hudState === "listening"
-                        || root.hudState === "speaking"
-                        || root.hudState === "polishing"
-                    )
-                    loops: Animation.Infinite
-                    onRunningChanged: {
-                        if (!running) dot.opacity = 1.0
+                Row {
+                    anchors.centerIn: parent
+                    spacing: 2.5
+                    visible: root.hudRms >= 0 && (root.hudState === "listening" || root.hudState === "speaking")
+
+                    Repeater {
+                        model: 4
+                        Rectangle {
+                            width: 3
+                            height: root.barHeight(index)
+                            radius: 1.5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: root.hudRms === 0 ? "#64748B" : root.accentColor()
+                            Behavior on height { NumberAnimation { duration: 65 } }
+                        }
                     }
-                    NumberAnimation { to: 0.30; duration: root.hudState === "speaking" ? 240 : 550; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 1.0; duration: root.hudState === "speaking" ? 240 : 550; easing.type: Easing.InOutSine }
+                }
+
+                Rectangle {
+                    id: dot
+                    anchors.centerIn: parent
+                    width: 11
+                    height: 11
+                    radius: 6
+                    visible: !(root.hudRms >= 0 && (root.hudState === "listening" || root.hudState === "speaking"))
+                    color: root.accentColor()
+
+                    SequentialAnimation on opacity {
+                        id: pulseAnim
+                        running: root.hudVisible && dot.visible && (
+                            root.hudState === "loading"
+                            || root.hudState === "listening"
+                            || root.hudState === "speaking"
+                            || root.hudState === "polishing"
+                        )
+                        loops: Animation.Infinite
+                        onRunningChanged: {
+                            if (!running) dot.opacity = 1.0
+                        }
+                        NumberAnimation { to: 0.30; duration: root.hudState === "speaking" ? 240 : 550; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1.0; duration: root.hudState === "speaking" ? 240 : 550; easing.type: Easing.InOutSine }
+                    }
                 }
             }
 
@@ -149,7 +191,7 @@ Window {
             Text {
                 id: mainText
                 Layout.fillWidth: true
-                Layout.maximumWidth: 740
+                Layout.maximumWidth: 680
                 Layout.alignment: Qt.AlignVCenter
                 text: root.hudText.length > 0 ? root.hudText : (root.hudHint.length > 0 ? root.hudHint : "Listening...")
                 color: root.hudText.length === 0
@@ -158,10 +200,39 @@ Window {
                 font.pixelSize: 16
                 font.italic: root.hudState === "listening" && root.hudText.length > 0
                 font.weight: root.hudState === "committed" ? Font.DemiBold : Font.Medium
-                // Multi-line wrapped up to 4 lines so longer dictated segments remain readable
                 wrapMode: Text.Wrap
                 elide: Text.ElideRight
                 maximumLineCount: 4
+            }
+
+            Rectangle {
+                visible: root.hudCanRepaste
+                Layout.alignment: Qt.AlignVCenter
+                radius: height / 2
+                color: repasteArea.containsMouse ? Qt.rgba(0.22, 0.74, 0.97, 0.30) : Qt.rgba(0.22, 0.74, 0.97, 0.16)
+                border.width: 1
+                border.color: Qt.rgba(0.22, 0.74, 0.97, 0.55)
+                implicitWidth: repasteLabel.implicitWidth + 22
+                implicitHeight: Math.max(38, repasteLabel.implicitHeight + 14)
+
+                Text {
+                    id: repasteLabel
+                    anchors.centerIn: parent
+                    text: "↻ Paste"
+                    color: "#BAE6FD"
+                    font.pixelSize: 12
+                    font.bold: true
+                }
+
+                MouseArea {
+                    id: repasteArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        console.log("DECKVOX_ACTION:paste_last")
+                    }
+                }
             }
 
             Rectangle {
@@ -171,15 +242,15 @@ Window {
                 color: clearArea.containsMouse ? Qt.rgba(0.97, 0.44, 0.44, 0.30) : Qt.rgba(0.97, 0.44, 0.44, 0.16)
                 border.width: 1
                 border.color: Qt.rgba(0.97, 0.44, 0.44, 0.55)
-                implicitWidth: clearLabel.implicitWidth + 18
-                implicitHeight: Math.max(26, clearLabel.implicitHeight + 10)
+                implicitWidth: clearLabel.implicitWidth + 22
+                implicitHeight: Math.max(38, clearLabel.implicitHeight + 14)
 
                 Text {
                     id: clearLabel
                     anchors.centerIn: parent
                     text: "✕ Clear"
                     color: "#FECACA"
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     font.bold: true
                 }
 

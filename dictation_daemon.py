@@ -143,6 +143,8 @@ PREVIEW_MODEL_DIR = Path(
 HUD_QML_PATH = BASE_DIR / "hud_overlay.qml"
 HUD_NATIVE_PATH = BASE_DIR / "wayland_hud.py"
 ENABLE_HUD = _cfg_bool("DICTATION_HUD", "hud", True)
+_RAW_HUD_POS = _cfg_str("DICTATION_HUD_POSITION", "hud_position", "top").strip().lower()
+HUD_POSITION = "bottom" if _RAW_HUD_POS == "bottom" else "top"
 HUD_IDLE_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_HUD_IDLE_CLOSE", "hud_idle_close_seconds", 60.0))
 HUD_COMMIT_HOLD_SEC = max(0.5, _cfg_float("DICTATION_HUD_COMMIT_HOLD", "hud_commit_hold_seconds", 4.0))
 ENABLE_LIVE_PREVIEW = _cfg_bool("DICTATION_LIVE_PREVIEW", "live_preview", False)
@@ -156,6 +158,8 @@ DEFAULT_MODE = _cfg_str("DICTATION_MODE", "mode", "toggle").lower()
 WARM_MIC = _cfg_bool("DICTATION_WARM_MIC", "warm_mic", True)
 IDLE_MIC_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_IDLE_MIC_CLOSE", "idle_mic_close_seconds", 45.0))
 AUTO_STOP_SILENCE_SEC = max(0.0, _cfg_float("DICTATION_AUTO_STOP_SILENCE", "auto_stop_silence_seconds", 60.0))
+DEAD_MIC_WARN_SEC = max(0.0, _cfg_float("DICTATION_DEAD_MIC_WARN_SEC", "dead_mic_warn_seconds", 2.0))
+HISTORY_MAX_ITEMS = max(1, _cfg_int("DICTATION_HISTORY_SIZE", "history_size", 10))
 RESTORE_CLIPBOARD = _cfg_bool("DICTATION_RESTORE_CLIPBOARD", "restore_clipboard", True)
 PASTE_WITH_SHIFT = _cfg_bool("DICTATION_PASTE_SHIFT", "paste_with_shift", False)
 PASTE_SHORTCUT = _cfg_str("DICTATION_PASTE_SHORTCUT", "paste_shortcut", "auto").strip().lower()
@@ -285,6 +289,25 @@ def _spawn_and_reap(cmd: list[str], env: dict[str, str] | None = None) -> None:
             pass
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+
+def compute_rms_level(samples: np.ndarray) -> tuple[int, bool]:
+    """Quantize float32 audio frame energy into 0..8 HUD meter bars and flag exact digital silence."""
+    if samples.size == 0:
+        return 0, True
+    peak = float(np.max(np.abs(samples)))
+    if peak < 1e-6:
+        return 0, True
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms <= 1e-5:
+        return 0, False
+    db = 20.0 * math.log10(rms)
+    # Map [-50 dBFS, -12 dBFS] -> [1, 8]
+    norm = (db - (-50.0)) / 38.0
+    if norm <= 0.0:
+        return 1, False
+    return min(8, max(1, int(round(1.0 + norm * 7.0)))), False
 
 
 
@@ -1203,11 +1226,13 @@ class HudOverlay:
         enabled: bool = ENABLE_HUD,
         idle_close_sec: float = HUD_IDLE_CLOSE_SEC,
         on_action: Callable[[str], None] | None = None,
+        position: str = HUD_POSITION,
     ) -> None:
         self.state_path = runtime_dir / "hud_state.json"
         self.enabled = enabled
         self.idle_close_sec = max(0.0, idle_close_sec)
         self.on_action = on_action
+        self.position = "bottom" if position == "bottom" else "top"
         self.proc: subprocess.Popen | None = None
         self._qml_bin: str | None = None
         self._backend: str = "none"  # "wayland" | "qml6" | "none"
@@ -1220,15 +1245,26 @@ class HudOverlay:
         self._idle_gen: int = 0
         self._expected_exits: set[int] = set()
         self._signal_respawns: int = 0
-        self._last_payload: tuple[bool, str, str, str, bool] | None = None
+        self._last_payload: tuple[object, ...] | None = None
         self._closing = False
 
-    def _write_state_json_locked(self, payload: tuple[bool, str, str, str, bool]) -> str:
-        visible, state, text, hint, can_clear = payload
-        raw = json.dumps(
-            {"visible": visible, "state": state, "text": text, "hint": hint, "can_clear": can_clear},
-            ensure_ascii=False,
-        )
+    def _write_state_json_locked(
+        self,
+        payload: tuple[bool, str, str, str, bool, bool, int],
+    ) -> str:
+        visible, state, text, hint, can_clear, can_repaste, rms = payload
+        obj: dict[str, object] = {
+            "visible": visible,
+            "state": state,
+            "text": text,
+            "hint": hint,
+            "can_clear": can_clear,
+            "can_repaste": can_repaste,
+            "position": getattr(self, "position", "top"),
+        }
+        if rms >= 0:
+            obj["rms"] = rms
+        raw = json.dumps(obj, ensure_ascii=False)
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(raw, encoding="utf-8")
         os.replace(tmp, self.state_path)
@@ -1288,16 +1324,16 @@ class HudOverlay:
                 if self.proc is proc:
                     self.proc = None
                 if not self._closing and not expected:
-                    if rc in (-signal.SIGUSR1, -signal.SIGUSR2) and self._signal_respawns < 5:
+                    if rc in (-signal.SIGUSR1, -signal.SIGUSR2, -signal.SIGURG) and self._signal_respawns < 5:
                         self._signal_respawns += 1
                         logger.warning("Floating HUD interrupted by signal (rc=%s); respawning if visible", rc)
-                        if self._last_payload is not None and self._last_payload[0] and self._can_spawn:
+                        if self._last_payload is not None and bool(self._last_payload[0]) and self._can_spawn:
                             self._spawn_proc_locked()
                     elif self._backend == "wayland" and self._qml_bin and HUD_QML_PATH.is_file():
                         logger.warning("Native Wayland HUD exited (rc=%s); falling back to qml6 HUD", rc)
                         self._wayland_failed = True
                         self._backend = "qml6"
-                        if self._last_payload is not None and self._last_payload[0] and self._can_spawn:
+                        if self._last_payload is not None and bool(self._last_payload[0]) and self._can_spawn:
                             self._spawn_proc_locked()
                     else:
                         logger.warning("Floating HUD exited unexpectedly (rc=%s); falling back to notifications", rc)
@@ -1324,6 +1360,7 @@ class HudOverlay:
 
         env = os.environ.copy()
         env.update(disp_env)
+        env["DICTATION_HUD_POSITION"] = getattr(self, "position", "top")
         try:
             if self._backend == "wayland":
                 proc = subprocess.Popen(
@@ -1337,18 +1374,28 @@ class HudOverlay:
                 self.proc = proc
                 threading.Thread(target=self._watch_stdout, args=(proc,), daemon=True).start()
                 threading.Thread(target=self._watch_stderr_and_exit, args=(proc,), daemon=True).start()
-                if self._last_payload is not None:
-                    v, s, t, h, cc = self._last_payload
-                    self._push_stdin_locked(
-                        json.dumps(
-                            {"visible": v, "state": s, "text": t, "hint": h, "can_clear": cc},
-                            ensure_ascii=False,
-                        )
-                    )
+                if self._last_payload is not None and len(self._last_payload) >= 4:
+                    lp = self._last_payload
+                    cc = bool(lp[4]) if len(lp) > 4 else False
+                    cr = bool(lp[5]) if len(lp) > 5 else False
+                    rms = int(lp[6]) if len(lp) > 6 and isinstance(lp[6], int) else -1
+                    raw_obj: dict[str, object] = {
+                        "visible": bool(lp[0]),
+                        "state": str(lp[1]),
+                        "text": str(lp[2]),
+                        "hint": str(lp[3]),
+                        "can_clear": cc,
+                        "can_repaste": cr,
+                        "position": getattr(self, "position", "top"),
+                    }
+                    if rms >= 0:
+                        raw_obj["rms"] = rms
+                    self._push_stdin_locked(json.dumps(raw_obj, ensure_ascii=False))
                 logger.info(
-                    "Native Wayland LayerShell HUD started (pid=%d, display=%s, zero-polling)",
+                    "Native Wayland LayerShell HUD started (pid=%d, display=%s, pos=%s, zero-polling)",
                     proc.pid,
                     disp_env["WAYLAND_DISPLAY"],
+                    getattr(self, "position", "top"),
                 )
                 return
 
@@ -1397,7 +1444,7 @@ class HudOverlay:
             if gen is not None and gen != self._idle_gen:
                 return
             self._idle_close_timer = None
-            if self._closing or (self._last_payload is not None and self._last_payload[0]):
+            if self._closing or (self._last_payload is not None and bool(self._last_payload[0])):
                 return
             if self.proc is not None:
                 proc = self.proc
@@ -1430,8 +1477,9 @@ class HudOverlay:
                 self._spawn_proc_locked()
         else:
             logger.info(
-                "Floating HUD ready in lazy low-RAM mode (backend=%s, idle close=%.0fs)",
+                "Floating HUD ready in lazy low-RAM mode (backend=%s, pos=%s, idle close=%.0fs)",
                 self._backend if disp_env else "auto-detect",
+                getattr(self, "position", "top"),
                 self.idle_close_sec,
             )
 
@@ -1443,19 +1491,40 @@ class HudOverlay:
         hint: str = "",
         auto_clear_sec: float = 0.0,
         can_clear: bool | None = None,
+        can_repaste: bool | None = None,
+        rms: int | None = None,
     ) -> None:
         with self._lock:
             if not self.enabled or self._closing:
                 return
+            lp = self._last_payload
             if can_clear is None:
                 eff_can_clear = (
-                    bool(self._last_payload[4])
-                    if (visible and state != "idle" and self._last_payload is not None)
+                    bool(lp[4])
+                    if (visible and state != "idle" and lp is not None and len(lp) > 4)
                     else False
                 )
             else:
                 eff_can_clear = bool(can_clear) and visible
-            payload = (visible, state, text, hint, eff_can_clear)
+
+            if can_repaste is None:
+                eff_can_repaste = (
+                    bool(lp[5])
+                    if (visible and state == "committed" and lp is not None and len(lp) > 5)
+                    else False
+                )
+            else:
+                eff_can_repaste = bool(can_repaste) and visible
+
+            if rms is None:
+                if visible and state in ("listening", "speaking") and lp is not None and len(lp) > 6 and isinstance(lp[6], int):
+                    eff_rms = int(lp[6])
+                else:
+                    eff_rms = -1
+            else:
+                eff_rms = int(rms) if (visible and rms >= 0) else -1
+
+            payload = (visible, state, text, hint, eff_can_clear, eff_can_repaste, eff_rms)
             self._hide_gen += 1
             if self._hide_timer is not None:
                 self._hide_timer.cancel()
@@ -1493,7 +1562,7 @@ class HudOverlay:
             if gen != self._hide_gen or not self.enabled or self._closing:
                 return
             self._hide_timer = None
-            payload = (False, "idle", "", "", False)
+            payload = (False, "idle", "", "", False, False, -1)
             if payload != self._last_payload:
                 self._last_payload = payload
                 raw_json = self._write_state_json_locked(payload)
@@ -1738,6 +1807,14 @@ class ContinuousDictationDaemon:
 
         self.runtime_dir, self._owns_runtime_dir = _get_runtime_dir()
         self.pid_file = self.runtime_dir / "dictation.pid"
+        self.cli_cmd_file = self.runtime_dir / "cli_command"
+        self.history_file = self.runtime_dir / "history.json"
+        self.last_transcript_file = self.runtime_dir / "last_transcript.txt"
+        self.transcript_history: collections.deque[dict[str, object]] = collections.deque(maxlen=HISTORY_MAX_ITEMS)
+        self._last_rms_level: int = -1
+        self._last_rms_push_ts: float = 0.0
+        self._zero_audio_frames: int = 0
+        self._dead_mic_warned: bool = False
         self.chime_files = prepare_chimes(self.runtime_dir)
         self.zh_converter = build_chinese_converter(CHINESE_VARIANT)
         if self.zh_converter is not None:
@@ -1748,6 +1825,7 @@ class ContinuousDictationDaemon:
             self.runtime_dir,
             enabled=ENABLE_HUD,
             on_action=self.cmd_queue.put,
+            position=HUD_POSITION,
         )
         self.previewer = StreamingPreviewer(
             PREVIEW_MODEL_DIR,
@@ -1829,6 +1907,37 @@ class ContinuousDictationDaemon:
             self.kbd.send_key("z", ctrl=True)
         return True
 
+    def _listening_hint(self) -> str:
+        return f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
+
+    def _record_transcript_history(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        hist = getattr(self, "transcript_history", None)
+        if hist is None:
+            hist = collections.deque(maxlen=HISTORY_MAX_ITEMS)
+            self.transcript_history = hist
+        hist.append({"ts": datetime.datetime.now().isoformat(timespec="seconds"), "text": clean})
+
+        rt_dir = getattr(self, "runtime_dir", None)
+        if rt_dir is None or not Path(rt_dir).is_dir():
+            return
+        try:
+            h_path = getattr(self, "history_file", Path(rt_dir) / "history.json")
+            tmp_h = h_path.with_suffix(".json.tmp")
+            tmp_h.write_text(json.dumps(list(hist), ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp_h, 0o600)
+            os.replace(tmp_h, h_path)
+
+            l_path = getattr(self, "last_transcript_file", Path(rt_dir) / "last_transcript.txt")
+            tmp_l = l_path.with_suffix(".txt.tmp")
+            tmp_l.write_text(clean, encoding="utf-8")
+            os.chmod(tmp_l, 0o600)
+            os.replace(tmp_l, l_path)
+        except OSError as exc:
+            logger.debug("Could not persist runtime transcript history: %s", exc)
+
     def _enqueue_segment(self, samples: np.ndarray) -> int:
         """Enqueue an audio segment, evicting the oldest if full. Returns number of evicted items."""
         evicted = 0
@@ -1845,12 +1954,21 @@ class ContinuousDictationDaemon:
                     return evicted
 
     def _feed_active_frame(self, samples: np.ndarray) -> None:
-        """Feed a frame to Silero VAD, update live speaking feedback, and gate Stage-1 preview."""
+        """Feed a frame to Silero VAD, update live RMS / dead-mic feedback, and gate Stage-1 preview."""
+        rms_lvl, is_zero = compute_rms_level(samples)
+        if is_zero:
+            self._zero_audio_frames = getattr(self, "_zero_audio_frames", 0) + 1
+        else:
+            self._zero_audio_frames = 0
+            self._dead_mic_warned = False
+
         self.vad.accept_waveform(samples)
         speech_now = self.vad.is_speech_detected()
         was_in_speech = self._in_speech
+        now_ts = time.monotonic()
+
         if speech_now:
-            self._last_speech_ts = time.monotonic()
+            self._last_speech_ts = now_ts
             if not was_in_speech:
                 self._in_speech = True
                 if self.previewer.enabled:
@@ -1858,17 +1976,54 @@ class ContinuousDictationDaemon:
                         self.previewer.push_audio(pre)
                     self._speech_preroll.clear()
                 else:
-                    self.hud.update(visible=True, state="speaking", text="", hint="Hearing you...")
+                    self._last_rms_level = rms_lvl
+                    self._last_rms_push_ts = now_ts
+                    self.hud.update(visible=True, state="speaking", text="", hint="Hearing you...", rms=rms_lvl)
+            elif not self.previewer.enabled and (
+                rms_lvl != getattr(self, "_last_rms_level", -1)
+                and (now_ts - getattr(self, "_last_rms_push_ts", 0.0)) >= 0.08
+            ):
+                self._last_rms_level = rms_lvl
+                self._last_rms_push_ts = now_ts
+                self.hud.update(visible=True, state="speaking", text="", hint="Hearing you...", rms=rms_lvl)
             if self.previewer.enabled:
                 self.previewer.push_audio(samples)
         else:
             self._in_speech = False
             if self.previewer.enabled:
                 self._speech_preroll.append(samples)
+
         self._drain_vad_segments()
-        if was_in_speech and not speech_now and not self.previewer.enabled and self._pending_segments == 0:
-            hint = f"Listening... ({self.button} to stop)" if self.button != "NONE" else "Listening..."
-            self.hud.update(visible=True, state="listening", text="", hint=hint)
+
+        if self._pending_segments == 0 and not speech_now and not self.previewer.enabled:
+            dead_frames_thresh = int(round((DEAD_MIC_WARN_SEC * SAMPLE_RATE) / WINDOW_SIZE)) if DEAD_MIC_WARN_SEC > 0 else 0
+            if (
+                dead_frames_thresh > 0
+                and getattr(self, "_zero_audio_frames", 0) >= dead_frames_thresh
+                and not getattr(self, "_dead_mic_warned", False)
+            ):
+                self._dead_mic_warned = True
+                self._last_rms_level = 0
+                self._last_rms_push_ts = now_ts
+                self.hud.update(
+                    visible=True,
+                    state="listening",
+                    text="",
+                    hint="Mic muted? (0 dB — check PipeWire input)",
+                    rms=0,
+                )
+            elif was_in_speech:
+                self._last_rms_level = rms_lvl
+                self._last_rms_push_ts = now_ts
+                self.hud.update(visible=True, state="listening", text="", hint=self._listening_hint(), rms=rms_lvl)
+            elif (
+                not getattr(self, "_dead_mic_warned", False)
+                and rms_lvl != getattr(self, "_last_rms_level", -1)
+                and (now_ts - getattr(self, "_last_rms_push_ts", 0.0)) >= 0.08
+            ):
+                self._last_rms_level = rms_lvl
+                self._last_rms_push_ts = now_ts
+                self.hud.update(visible=True, state="listening", text="", hint=self._listening_hint(), rms=rms_lvl)
 
     def _dump_debug_segment(
         self,
@@ -2175,6 +2330,45 @@ class ContinuousDictationDaemon:
                 can_clear=False,
             )
 
+    def paste_last_transcript(self) -> bool:
+        """Re-paste the most recent finalized transcript from the 10-item ring buffer."""
+        hist = getattr(self, "transcript_history", None)
+        last_text = ""
+        if hist:
+            last_entry = hist[-1]
+            last_text = str(last_entry.get("text") or "") if isinstance(last_entry, dict) else str(last_entry)
+        if not last_text:
+            l_path = getattr(self, "last_transcript_file", None)
+            if l_path is not None and Path(l_path).is_file():
+                try:
+                    last_text = Path(l_path).read_text(encoding="utf-8").strip()
+                except OSError:
+                    last_text = ""
+        if not last_text:
+            self.hud.update(
+                visible=True,
+                state="error",
+                text="No recent transcript to paste",
+                auto_clear_sec=1.4,
+                can_clear=False,
+                can_repaste=False,
+            )
+            return False
+
+        self._paste_text(last_text, record_history=False)
+        with self.state_lock:
+            still_active = self.active
+        can_clear = getattr(self, "_last_pasted_len", 0) > 0
+        self.hud.update(
+            visible=True,
+            state="committed",
+            text=last_text,
+            auto_clear_sec=0.0 if still_active else (HUD_COMMIT_HOLD_SEC if can_clear else 1.4),
+            can_clear=can_clear,
+            can_repaste=True,
+        )
+        return True
+
     def _spawn_pw_record(self) -> subprocess.Popen | None:
         pw_record = shutil.which("pw-record")
         if not pw_record:
@@ -2332,6 +2526,9 @@ class ContinuousDictationDaemon:
         if action.kind == "stop_dictation":
             self.cmd_queue.put("stop")
             return True
+        if action.kind == "paste_last":
+            self.paste_last_transcript()
+            return False
         if not self.kbd.available:
             logger.warning("Cannot execute voice command %r without /dev/uinput", action.label)
             return False
@@ -2406,7 +2603,7 @@ class ContinuousDictationDaemon:
                 can_clear=getattr(self, "_last_pasted_len", 0) > 0,
             )
 
-    def _paste_text(self, text: str) -> None:
+    def _paste_text(self, text: str, *, record_history: bool = True) -> None:
         is_pure_punct = bool(text) and all(
             unicodedata.category(ch).startswith("P") or ch in "\n\r\t" for ch in text
         )
@@ -2427,6 +2624,8 @@ class ContinuousDictationDaemon:
             return
 
         time.sleep(0.03)
+        if record_history:
+            self._record_transcript_history(text)
         is_term = self._is_terminal_focused()
         use_shift = self._resolve_paste_shift(is_term)
         try:
@@ -2583,15 +2782,23 @@ class ContinuousDictationDaemon:
                         in_speech = self._in_speech
                     if not in_speech:
                         can_clear = getattr(self, "_last_pasted_len", 0) > 0
+                        has_hist = bool(getattr(self, "transcript_history", None))
                         if still_active:
-                            self.hud.update(visible=True, state="committed", text=text, can_clear=can_clear)
+                            self.hud.update(
+                                visible=True,
+                                state="committed",
+                                text=text,
+                                can_clear=can_clear,
+                                can_repaste=has_hist,
+                            )
                         else:
                             self.hud.update(
                                 visible=True,
                                 state="committed",
                                 text=text,
-                                auto_clear_sec=HUD_COMMIT_HOLD_SEC if can_clear else 1.2,
+                                auto_clear_sec=HUD_COMMIT_HOLD_SEC if (can_clear or has_hist) else 1.2,
                                 can_clear=can_clear,
+                                can_repaste=has_hist,
                             )
                 else:
                     self._dump_debug_segment(
@@ -2694,8 +2901,26 @@ class ContinuousDictationDaemon:
             self.cmd_queue.put("toggle")
         elif signum == signal.SIGUSR2:
             self.cmd_queue.put("stop")
+        elif hasattr(signal, "SIGURG") and signum == signal.SIGURG:
+            self.cmd_queue.put("cli_cmd")
         else:
             self.cmd_queue.put("quit")
+
+    def _dispatch_cli_command_file(self) -> None:
+        cmd_path = getattr(self, "cli_cmd_file", None)
+        if cmd_path is None or not Path(cmd_path).is_file():
+            return
+        try:
+            action = Path(cmd_path).read_text(encoding="utf-8").strip().lower()
+            Path(cmd_path).unlink(missing_ok=True)
+        except OSError:
+            return
+        if action in ("paste_last", "paste-last", "repaste"):
+            self.paste_last_transcript()
+        elif action == "clear_last":
+            self.clear_last_segment()
+        elif action in ("toggle", "start", "stop", "preload"):
+            self.cmd_queue.put(action)
 
     def _check_auto_stop_silence(self) -> None:
         if self.auto_stop_silence_sec <= 0 or self.mode != "toggle":
@@ -2737,6 +2962,8 @@ class ContinuousDictationDaemon:
 
         signal.signal(signal.SIGUSR1, self._handle_signal)
         signal.signal(signal.SIGUSR2, self._handle_signal)
+        if hasattr(signal, "SIGURG"):
+            signal.signal(signal.SIGURG, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
 
@@ -2766,6 +2993,10 @@ class ContinuousDictationDaemon:
                     self._trigger_model_warmup(show_ready_toast=True)
                 elif cmd == "clear_last":
                     self.clear_last_segment()
+                elif cmd == "paste_last":
+                    self.paste_last_transcript()
+                elif cmd == "cli_cmd":
+                    self._dispatch_cli_command_file()
                 elif cmd == "quit":
                     self.stop_event.set()
         finally:
@@ -2800,6 +3031,7 @@ class ContinuousDictationDaemon:
             self.http.close()
             self._warmup_http.close()
             self.pid_file.unlink(missing_ok=True)
+            self.cli_cmd_file.unlink(missing_ok=True)
             if self._owns_runtime_dir:
                 shutil.rmtree(self.runtime_dir, ignore_errors=True)
 
