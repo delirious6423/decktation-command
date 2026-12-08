@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import ctypes
 import dataclasses
 import datetime
 import fcntl
@@ -32,6 +33,7 @@ import math
 import os
 import platform
 import queue
+import re
 import select
 import shutil
 import signal
@@ -156,6 +158,7 @@ IDLE_MIC_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_IDLE_MIC_CLOSE", "idle_mic_c
 AUTO_STOP_SILENCE_SEC = max(0.0, _cfg_float("DICTATION_AUTO_STOP_SILENCE", "auto_stop_silence_seconds", 60.0))
 RESTORE_CLIPBOARD = _cfg_bool("DICTATION_RESTORE_CLIPBOARD", "restore_clipboard", True)
 PASTE_WITH_SHIFT = _cfg_bool("DICTATION_PASTE_SHIFT", "paste_with_shift", False)
+PASTE_SHORTCUT = _cfg_str("DICTATION_PASTE_SHORTCUT", "paste_shortcut", "auto").strip().lower()
 PLAY_CHIMES = _cfg_bool("DICTATION_CHIMES", "chimes", True)
 SEND_NOTIFICATIONS = _cfg_bool("DICTATION_NOTIFY", "notify", True)
 MIN_SILENCE_SEC = _cfg_float("DICTATION_MIN_SILENCE", "min_silence", 0.70)
@@ -282,6 +285,258 @@ def _spawn_and_reap(cmd: list[str], env: dict[str, str] | None = None) -> None:
             pass
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+
+MAX_BINARY_CLIP_BYTES = 8 * 1024 * 1024
+BINARY_CLIP_MIMES = ("image/png", "image/jpeg", "image/webp", "image/bmp", "text/uri-list")
+
+TERMINAL_WINDOW_CLASSES = frozenset(
+    {
+        "konsole",
+        "org.kde.konsole",
+        "yakuake",
+        "org.kde.yakuake",
+        "kitty",
+        "alacritty",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "foot",
+        "footclient",
+        "xterm",
+        "uxterm",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "org.gnome.terminal",
+        "org.gnome.console",
+        "kgx",
+        "xfce4-terminal",
+        "tilix",
+        "terminator",
+        "sakura",
+        "lxterminal",
+        "qterminal",
+        "rio",
+        "warp",
+        "tabby",
+    }
+)
+
+
+def is_terminal_window_class(wm_class: str | None) -> bool:
+    """Return True if a Wayland resourceClass / X11 WM_CLASS belongs to a terminal emulator."""
+    if not wm_class:
+        return False
+    tokens = [t.strip().strip('"').lower() for t in re.split(r"[,;\s]+", wm_class) if t.strip()]
+    for tok in tokens:
+        if tok in TERMINAL_WINDOW_CLASSES:
+            return True
+        base = tok.rsplit(".", 1)[-1]
+        if base in TERMINAL_WINDOW_CLASSES:
+            return True
+    return False
+
+
+def _x11_active_wm_class(display: str) -> str | None:
+    """Zero-fork X11/XWayland active window WM_CLASS lookup via ctypes libX11 (~0.3 ms)."""
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None
+
+    c_vp = ctypes.c_void_p
+    c_ul = ctypes.c_ulong
+    c_i = ctypes.c_int
+    c_long = ctypes.c_long
+
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = c_vp
+    x11.XCloseDisplay.argtypes = [c_vp]
+    x11.XDefaultRootWindow.argtypes = [c_vp]
+    x11.XDefaultRootWindow.restype = c_ul
+    x11.XInternAtom.argtypes = [c_vp, ctypes.c_char_p, c_i]
+    x11.XInternAtom.restype = c_ul
+    x11.XGetWindowProperty.argtypes = [
+        c_vp, c_ul, c_ul, c_long, c_long, c_i, c_ul,
+        ctypes.POINTER(c_ul), ctypes.POINTER(c_i), ctypes.POINTER(c_ul),
+        ctypes.POINTER(c_ul), ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+    x11.XGetWindowProperty.restype = c_i
+    x11.XFree.argtypes = [c_vp]
+
+    dpy = x11.XOpenDisplay(display.encode("utf-8"))
+    if not dpy:
+        return None
+    try:
+        root = x11.XDefaultRootWindow(dpy)
+        net_active = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 1)
+        wm_class_atom = x11.XInternAtom(dpy, b"WM_CLASS", 1)
+        if not net_active or not wm_class_atom:
+            return None
+        actual_type, actual_fmt, nitems, bytes_after = c_ul(), c_i(), c_ul(), c_ul()
+        prop = ctypes.POINTER(ctypes.c_ubyte)()
+        rc = x11.XGetWindowProperty(
+            dpy, root, net_active, 0, 1, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+        )
+        if rc != 0 or not prop or nitems.value == 0:
+            if prop:
+                x11.XFree(prop)
+            return None
+        win_id = ctypes.cast(prop, ctypes.POINTER(c_ul))[0]
+        x11.XFree(prop)
+        if not win_id:
+            return None
+        prop2 = ctypes.POINTER(ctypes.c_ubyte)()
+        rc2 = x11.XGetWindowProperty(
+            dpy, win_id, wm_class_atom, 0, 64, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop2),
+        )
+        if rc2 != 0 or not prop2 or nitems.value == 0:
+            if prop2:
+                x11.XFree(prop2)
+            return None
+        raw = bytes(prop2[: nitems.value])
+        x11.XFree(prop2)
+        parts = [p.decode("utf-8", errors="ignore").strip() for p in raw.split(b"\x00") if p]
+        return " ".join(parts) if parts else None
+    except Exception:
+        return None
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def _kwin_scripting_active_window_class(qdbus: str, env: dict[str, str]) -> str | None:
+    """Query active Wayland window resourceClass via KDE KWin Scripting D-Bus (Plasma 5 & 6)."""
+    journalctl = shutil.which("journalctl")
+    if not journalctl:
+        return None
+    tok = f"{os.getpid()}_{time.monotonic_ns()}"
+    plugin = f"deckvox_winprobe_{tok}"
+    marker = f"DECKVOX_WIN:{tok}:"
+    js = (
+        'var w = (typeof workspace.activeWindow !== "undefined") '
+        "? workspace.activeWindow : workspace.activeClient;\n"
+        'var cls = w ? (w.resourceClass || w.resourceName || "") : "";\n'
+        f'print("{marker}" + cls);\n'
+    )
+    js_path: str | None = None
+    loaded = False
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".js", prefix="deckvox_kwin_", delete=False) as tf:
+            tf.write(js)
+            js_path = tf.name
+        r_load = subprocess.run(
+            [qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", js_path, plugin],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=0.30,
+            check=False,
+        )
+        sid = r_load.stdout.strip()
+        if r_load.returncode != 0 or not sid.isdigit():
+            return None
+        loaded = True
+        r_run = subprocess.run(
+            [qdbus, "org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script.run"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=0.30,
+            check=False,
+        )
+        if r_run.returncode != 0:
+            return None
+        for attempt in range(2):
+            r_log = subprocess.run(
+                [journalctl, "--user", "_COMM=kwin_wayland", "-n", "15", "--no-pager", "-o", "cat"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=0.30,
+                check=False,
+            )
+            if r_log.returncode == 0 and r_log.stdout:
+                for line in reversed(r_log.stdout.splitlines()):
+                    if marker in line:
+                        cls = line.split(marker, 1)[1].strip()
+                        return cls or None
+            if attempt == 0:
+                time.sleep(0.015)
+    except Exception:
+        return None
+    finally:
+        if loaded:
+            try:
+                subprocess.run(
+                    [qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", plugin],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=0.25,
+                    check=False,
+                )
+            except Exception:
+                pass
+        if js_path:
+            try:
+                os.unlink(js_path)
+            except OSError:
+                pass
+    return None
+
+
+def detect_active_window_class() -> str | None:
+    """Detect focused window resourceClass / WM_CLASS across KDE Wayland and X11/XWayland."""
+    disp_env = _detect_display_env()
+    kdotool = shutil.which("kdotool")
+    if kdotool and ("WAYLAND_DISPLAY" in disp_env or "DISPLAY" in disp_env):
+        env = _dbus_env()
+        env.update(disp_env)
+        try:
+            proc = subprocess.run(
+                [kdotool, "getactivewindow", "getwindowclassname"],
+                capture_output=True, text=True, env=env, timeout=0.25, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+
+    if "DISPLAY" in disp_env:
+        cls = _x11_active_wm_class(disp_env["DISPLAY"])
+        if cls:
+            return cls
+
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if qdbus and "WAYLAND_DISPLAY" in disp_env:
+        env = _dbus_env()
+        env.update(disp_env)
+        cls = _kwin_scripting_active_window_class(qdbus, env)
+        if cls:
+            return cls
+        try:
+            proc = subprocess.run(
+                [qdbus, "org.kde.KWin", "/KWin", "org.kde.KWin.supportInformation"],
+                capture_output=True, text=True, env=env, timeout=0.30, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                cur_cls: str | None = None
+                for line in proc.stdout.splitlines():
+                    s = line.strip()
+                    if s.startswith("resourceClass:"):
+                        cur_cls = s.split(":", 1)[1].strip()
+                    elif s.startswith("active:") and s.split(":", 1)[1].strip().lower() in ("true", "1"):
+                        if cur_cls:
+                            return cur_cls
+        except Exception:
+            pass
+    return None
 
 
 class UInputPasteKeyboard:
@@ -416,6 +671,14 @@ def _dbus_env() -> dict[str, str]:
     return env
 
 
+@dataclasses.dataclass(frozen=True)
+class ClipboardSnapshot:
+    """Multi-MIME clipboard snapshot supporting binary screenshots (`image/png`) and plain text."""
+
+    mime: str
+    data: bytes | str
+
+
 class ClipboardBackend:
     """Cross-desktop clipboard abstraction (wl-clipboard -> KDE Klipper -> xclip/xsel)."""
 
@@ -426,6 +689,117 @@ class ClipboardBackend:
         self.qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
         self.xclip = shutil.which("xclip")
         self.xsel = shutil.which("xsel")
+
+    def snapshot(self) -> ClipboardSnapshot | None:
+        """Capture current clipboard contents including binary images (up to 8 MB) so screenshots survive."""
+        if self.wl_paste and os.environ.get("WAYLAND_DISPLAY"):
+            types_proc = subprocess.run(
+                [self.wl_paste, "--list-types"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if types_proc.returncode == 0:
+                types = set(types_proc.stdout.splitlines())
+                for mime in BINARY_CLIP_MIMES:
+                    if mime in types:
+                        raw_proc = subprocess.run(
+                            [self.wl_paste, "--type", mime],
+                            capture_output=True,
+                            text=False,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
+                            return ClipboardSnapshot(mime=mime, data=raw_proc.stdout)
+                        return None
+                if any(t.startswith("image/") for t in types):
+                    img_mime = sorted(t for t in types if t.startswith("image/"))[0]
+                    raw_proc = subprocess.run(
+                        [self.wl_paste, "--type", img_mime],
+                        capture_output=True,
+                        text=False,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
+                        return ClipboardSnapshot(mime=img_mime, data=raw_proc.stdout)
+                    return None
+                val = subprocess.run(
+                    [self.wl_paste, "--no-newline"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                return ClipboardSnapshot(mime="text/plain", data=val.stdout) if val.returncode == 0 else None
+
+        if self.xclip and os.environ.get("DISPLAY"):
+            tgt_proc = subprocess.run(
+                [self.xclip, "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if tgt_proc.returncode == 0:
+                targets = set(tgt_proc.stdout.splitlines())
+                for mime in BINARY_CLIP_MIMES:
+                    if mime in targets:
+                        raw_proc = subprocess.run(
+                            [self.xclip, "-selection", "clipboard", "-t", mime, "-o"],
+                            capture_output=True,
+                            text=False,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
+                            return ClipboardSnapshot(mime=mime, data=raw_proc.stdout)
+                        return None
+
+        plain = self.get_text_if_plain()
+        return ClipboardSnapshot(mime="text/plain", data=plain) if plain is not None else None
+
+    def restore(self, snap: ClipboardSnapshot | str | None) -> bool:
+        """Restore a plain-text or binary MIME clipboard snapshot."""
+        if snap is None:
+            return False
+        if isinstance(snap, str):
+            return self.set_text(snap)
+        if isinstance(snap.data, str) or snap.mime == "text/plain":
+            text_val = snap.data if isinstance(snap.data, str) else snap.data.decode("utf-8", errors="ignore")
+            return self.set_text(text_val)
+        return self.set_binary(snap.mime, snap.data)
+
+    def set_binary(self, mime: str, data: bytes) -> bool:
+        if not data:
+            return False
+        if self.wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+            proc = subprocess.run(
+                [self.wl_copy, "--type", mime],
+                input=data,
+                text=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        if self.xclip and os.environ.get("DISPLAY"):
+            proc = subprocess.run(
+                [self.xclip, "-selection", "clipboard", "-t", mime, "-i"],
+                input=data,
+                text=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        return False
 
     def get_text_if_plain(self) -> str | None:
         """Return current plain-text clipboard, or None if non-text/binary (e.g. image) to avoid clobbering."""
@@ -461,7 +835,6 @@ class ClipboardBackend:
             )
             if proc.returncode == 0:
                 text = proc.stdout.removesuffix("\n")
-                # Empty string from Klipper often indicates an image/non-text clipboard entry; do not overwrite later
                 return text if text != "" else None
 
         if self.xclip and os.environ.get("DISPLAY"):
@@ -1410,7 +1783,8 @@ class ContinuousDictationDaemon:
         self.http = httpx.Client(timeout=60.0)
         self._warmup_http = httpx.Client(timeout=60.0)
         self._restore_timer: threading.Timer | None = None
-        self._saved_clip: str | None = None
+        self._saved_clip: ClipboardSnapshot | str | None = None
+        self._last_pasted_in_terminal: bool = False
         self._clip_lock = threading.Lock()
         self._last_pasted_len: int = 0
         self._warmup_lock = threading.Lock()
@@ -1432,6 +1806,28 @@ class ContinuousDictationDaemon:
         if not vad_cfg.validate():
             raise RuntimeError(f"Invalid Silero VAD config for {self.vad_model}")
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
+
+    def _is_terminal_focused(self) -> bool:
+        try:
+            return is_terminal_window_class(detect_active_window_class())
+        except Exception:
+            return False
+
+    def _resolve_paste_shift(self, is_terminal: bool) -> bool:
+        if PASTE_WITH_SHIFT or PASTE_SHORTCUT in ("ctrl_shift_v", "shift", "true", "1"):
+            return True
+        if PASTE_SHORTCUT in ("ctrl_v", "false", "0"):
+            return False
+        return is_terminal
+
+    def _delete_pasted_chars(self, pasted_len: int, in_terminal: bool) -> bool:
+        if pasted_len <= 0 or not self.kbd.available:
+            return False
+        if in_terminal or pasted_len <= 120:
+            self.kbd.send_key("backspace", repeat=min(pasted_len, 1000))
+        else:
+            self.kbd.send_key("z", ctrl=True)
+        return True
 
     def _enqueue_segment(self, samples: np.ndarray) -> int:
         """Enqueue an audio segment, evicting the oldest if full. Returns number of evicted items."""
@@ -1738,18 +2134,16 @@ class ContinuousDictationDaemon:
         if clip_lock is not None:
             with clip_lock:
                 pasted_len = self._last_pasted_len
+                in_term = getattr(self, "_last_pasted_in_terminal", False)
                 self._last_pasted_len = 0
         else:
             pasted_len = self._last_pasted_len
+            in_term = getattr(self, "_last_pasted_in_terminal", False)
             self._last_pasted_len = 0
 
         if pasted_len > 0:
             if self.kbd.available:
-                if pasted_len <= 120:
-                    self.kbd.send_key("backspace", repeat=pasted_len)
-                else:
-                    self.kbd.send_key("z", ctrl=True)
-                deleted = True
+                deleted = self._delete_pasted_chars(pasted_len, in_term or self._is_terminal_focused())
             else:
                 logger.warning("Cannot clear last segment without /dev/uinput")
 
@@ -1931,7 +2325,7 @@ class ContinuousDictationDaemon:
             self._saved_clip = None
             self._restore_timer = None
         if saved is not None:
-            self.clipboard.set_text(saved)
+            self.clipboard.restore(saved)
 
     def _run_single_voice_action(self, action: voice_commands.VoiceAction) -> bool:
         """Execute one VoiceAction. Returns True if dictation stop was requested."""
@@ -1954,9 +2348,10 @@ class ContinuousDictationDaemon:
             else:
                 self._last_pasted_len = 0
         elif action.kind == "delete_last":
-            if 0 < self._last_pasted_len <= 120:
-                self.kbd.send_key("backspace", repeat=self._last_pasted_len)
-            else:
+            in_term = getattr(self, "_last_pasted_in_terminal", False) or self._is_terminal_focused()
+            if self._last_pasted_len > 0:
+                self._delete_pasted_chars(self._last_pasted_len, in_term)
+            elif not in_term:
                 self.kbd.send_key("z", ctrl=True)
             self._last_pasted_len = 0
         elif action.kind == "clear_all":
@@ -2021,7 +2416,7 @@ class ContinuousDictationDaemon:
                 self._restore_timer.cancel()
                 self._restore_timer = None
             elif RESTORE_CLIPBOARD:
-                self._saved_clip = self.clipboard.get_text_if_plain()
+                self._saved_clip = self.clipboard.snapshot()
 
         if not self.clipboard.set_text(out_text):
             logger.warning("No clipboard backend available; transcript: %s", out_text)
@@ -2032,9 +2427,13 @@ class ContinuousDictationDaemon:
             return
 
         time.sleep(0.03)
+        is_term = self._is_terminal_focused()
+        use_shift = self._resolve_paste_shift(is_term)
         try:
-            self.kbd.send_paste(with_shift=PASTE_WITH_SHIFT)
-            self._last_pasted_len = len(out_text)
+            self.kbd.send_paste(with_shift=use_shift)
+            with self._clip_lock:
+                self._last_pasted_len = len(out_text)
+                self._last_pasted_in_terminal = is_term
         except Exception as exc:
             logger.warning("uinput paste failed: %s", exc)
             return
