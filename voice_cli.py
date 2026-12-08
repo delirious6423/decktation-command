@@ -6,6 +6,7 @@ Usage:
   voice_cli.py load
   voice_cli.py unload
   voice_cli.py toggle
+  voice_cli.py cancel
   voice_cli.py paste-last
   voice_cli.py history
   voice_cli.py transcribe input.wav
@@ -110,6 +111,14 @@ def cmd_toggle(_args: argparse.Namespace) -> None:
         "Start it with: systemctl --user start deckvox-daemon.service",
         file=sys.stderr,
     )
+    sys.exit(1)
+
+
+def cmd_cancel(_args: argparse.Namespace) -> None:
+    if _send_daemon_action("cancel"):
+        print("Cancelled active dictation")
+        return
+    print("Deckvox daemon is not running.", file=sys.stderr)
     sys.exit(1)
 
 
@@ -255,6 +264,7 @@ def main() -> None:
     sub.add_parser("load")
     sub.add_parser("unload")
     sub.add_parser("toggle")
+    sub.add_parser("cancel")
     sub.add_parser("paste-last")
 
     p_hist = sub.add_parser("history")
@@ -276,6 +286,7 @@ def main() -> None:
         "load": cmd_load,
         "unload": cmd_unload,
         "toggle": cmd_toggle,
+        "cancel": cmd_cancel,
         "paste-last": cmd_paste_last,
         "history": cmd_history,
         "transcribe": cmd_transcribe,
