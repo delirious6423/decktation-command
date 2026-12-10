@@ -18,11 +18,17 @@ VOICE_PORT="${VOICE_PORT:-8765}"
 # Environment values are interpolated into unit files; CR/LF would let a value inject
 # whole new directives (ExecStartPre=, Environment=LD_PRELOAD=, ...), and "%" would be
 # treated as a systemd specifier. Reject control characters outright and escape the rest.
-if [[ "${VOICE_HOST}" != "[::1]" && ! "${VOICE_HOST}" =~ ^[A-Za-z0-9._:\-]+$ ]]; then
+if [[ "${VOICE_HOST}" == \[*\] ]]; then
+  inner_host="${VOICE_HOST:1:-1}"
+  if [[ ! "${inner_host}" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+    echo "ERROR: invalid VOICE_HOST: ${VOICE_HOST}" >&2
+    exit 1
+  fi
+elif [[ ! "${VOICE_HOST}" =~ ^[A-Za-z0-9._:\-]+$ ]]; then
   echo "ERROR: invalid VOICE_HOST: ${VOICE_HOST}" >&2
   exit 1
 fi
-if [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (( 10#${VOICE_PORT} < 1 || 10#${VOICE_PORT} > 65535 )); then
+if [[ "${#VOICE_PORT}" -gt 5 ]] || [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (( 10#${VOICE_PORT} > 65535 )); then
   echo "ERROR: invalid VOICE_PORT: ${VOICE_PORT} (expected a decimal port 1-65535, no leading zeros)" >&2
   exit 1
 fi
@@ -85,6 +91,15 @@ desktop_quote() {
 # --- Compute every escaped value BEFORE writing anything -----------------------------
 # A rejection here (e.g. CR/LF in a daemon env var) must not leave a fresh server unit
 # beside a stale/absent daemon unit.
+case "${PROJECT_DIR}" in
+  *'"'*|*"'"*|*\\*)
+    echo "ERROR: project path contains a quote or backslash, which systemd forbids in executable paths:" >&2
+    echo "  ${PROJECT_DIR}" >&2
+    echo "Move the clone to a path without those characters, then rerun." >&2
+    exit 1
+    ;;
+esac
+
 SERVER_URL_ENV="$(escape_env_value "${VOICE_SERVER_URL}")"
 PROJECT_DIR_QUOTED="$(systemd_quote "${PROJECT_DIR}")"
 # WorkingDirectory= takes a bare (unquoted) path in systemd; only specifier escaping applies.
@@ -171,6 +186,13 @@ Type=Application
 Categories=Utility;Audio;
 Keywords=dictation;voice;mic;asr;speech;command;deckvox;
 EOF
+
+for dest in "${SERVICE_DIR}/deckvox-server.service" "${SERVICE_DIR}/deckvox-daemon.service" "${APP_DIR}/deckvox-toggle.desktop"; do
+  if [[ -d "${dest}" ]]; then
+    echo "ERROR: destination exists as a directory, refusing to install over it: ${dest}" >&2
+    exit 1
+  fi
+done
 
 mv -f "${SERVER_TMP}" "${SERVICE_DIR}/deckvox-server.service"
 mv -f "${DAEMON_TMP}" "${SERVICE_DIR}/deckvox-daemon.service"

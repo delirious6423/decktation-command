@@ -52,10 +52,12 @@ systemctl --user enable --now deckvox-server.service deckvox-daemon.service
 
 Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_CONFIG`) or environment variables (env vars override TOML):
 
+> **Installer-time keys:** under the generated systemd units, `host`/`port` (server) and `server_url` (daemon) are baked into the units by `install-user-service.sh` from `VOICE_HOST`/`VOICE_PORT`/`VOICE_SERVER_URL` at install time and shadow the TOML keys. To change them, re-export the env vars and re-run the installer (then `daemon-reload` + restart), or edit the generated unit directly.
+
 ```toml
 [server]
-host = "127.0.0.1"            # bind address (non-loopback requires api_token below)
-port = 8765                   # server port
+host = "127.0.0.1"            # bind address (non-loopback requires api_token below; installer-time under systemd: see note)
+port = 8765                   # server port (installer-time under systemd: see note)
 api_token = ""                # optional shared Bearer token; REQUIRED when host is non-loopback
 models_dir = ""               # models root ("" = <repo>/models)
 asr_model = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" # ASR model directory name under models_dir

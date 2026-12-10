@@ -653,13 +653,10 @@ class WaylandHud:
             serial, _w, _h = struct.unpack_from("<III", payload, 0)
             self.send(self.layer_surface_id, 6, struct.pack("<I", serial))
             self.configured = True
-            self._needs_redraw = True
         elif oid == self.layer_surface_id and op == 1:
             self.closed = True
         elif oid in self.buffers and op == 0:
             self.buffers[oid].busy = False
-            # A deferred redraw (both buffers busy) must be retried once one frees up.
-            self._needs_redraw = True
         elif oid == self.seat_id and op == 0 and len(payload) >= 4:
             caps = struct.unpack_from("<I", payload, 0)[0]
             if (caps & WL_SEAT_CAP_POINTER) and self.pointer_id == 0:
@@ -943,6 +940,9 @@ class WaylandHud:
         self.send(self.surface_id, 1, struct.pack("<Iii", buf.buf_id, 0, 0))
         self.send(self.surface_id, 2, struct.pack("<iiii", *dmg))
         self.send(self.surface_id, 6)
+        # Successful attach consumes any pending deferred-redraw flag (setters live only
+        # in _redraw's deferral branches; release/configure events wake run() to retry).
+        self._needs_redraw = False
 
     @staticmethod
     def _safe_text(value: object) -> str:

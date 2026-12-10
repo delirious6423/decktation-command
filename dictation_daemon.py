@@ -70,8 +70,17 @@ except ImportError:  # pragma: no cover
 
 __version__ = "0.3.0"
 
+def _resolve_log_level(env_key: str) -> int:
+    raw = os.environ.get(env_key, "INFO").upper()
+    try:
+        return logging._checkLevel(raw)  # type: ignore[attr-defined]
+    except Exception:
+        print(f"Invalid {env_key}={raw!r}; falling back to INFO", file=sys.stderr)
+        return logging.INFO
+
+
 logging.basicConfig(
-    level=os.environ.get("DICTATION_LOG_LEVEL", "INFO").upper(),
+    level=_resolve_log_level("DICTATION_LOG_LEVEL"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 # Silence per-request httpx/httpcore INFO spam to minimize persistent journald SSD writes
@@ -88,9 +97,9 @@ CONFIG_FILE = Path(
 )
 
 
-def _load_toml_sections(path: Path) -> tuple[dict[str, object], dict[str, str]]:
+def _load_toml_sections(path: Path) -> tuple[dict[str, object], dict[str, str], dict[str, object]]:
     if tomllib is None or not path.is_file():
-        return {}, {}
+        return {}, {}, {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         section = data.get("dictation", data)
@@ -102,20 +111,29 @@ def _load_toml_sections(path: Path) -> tuple[dict[str, object], dict[str, str]]:
                 ks = str(k).strip()
                 if ks and isinstance(v, str):
                     vocab[ks] = v
-        return dict_cfg, vocab
+        raw_server = data.get("server", {})
+        server_cfg = raw_server if isinstance(raw_server, dict) else {}
+        return dict_cfg, vocab, server_cfg
     except Exception as exc:
         logger.warning("Failed to parse config %s: %s", path, exc)
-        return {}, {}
+        return {}, {}, {}
 
 
-_CFG, VOCABULARY_ALIASES = _load_toml_sections(CONFIG_FILE)
+_CFG, VOCABULARY_ALIASES, _SERVER_CFG = _load_toml_sections(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    if env_key in os.environ:
+    # Empty/whitespace values are treated as unset (when a non-empty default exists):
+    # documented "" placeholders in config examples (e.g. models_dir = "", vad_model = "")
+    # and empty-but-set env vars must fall back to the default, never collapse to "."/""
+    # paths or invalid enum values.
+    if env_key in os.environ and os.environ[env_key].strip() != "":
         return os.environ[env_key]
     val = _CFG.get(toml_key)
-    return str(val) if val is not None else default
+    if val is None:
+        return default
+    text = str(val)
+    return text if (text.strip() != "" or default == "") else default
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
@@ -160,7 +178,18 @@ def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
     return value
 
 
-MODELS_DIR_CFG = Path(_cfg_str("VOICE_MODELS_DIR", "models_dir", str(BASE_DIR / "models")))
+def _models_dir_cfg() -> Path:
+    env_val = os.environ.get("VOICE_MODELS_DIR", "").strip()
+    if env_val:
+        return Path(env_val)
+    for section in (_CFG, _SERVER_CFG):
+        val = section.get("models_dir")
+        if isinstance(val, str) and val.strip():
+            return Path(val)
+    return BASE_DIR / "models"
+
+
+MODELS_DIR_CFG = _models_dir_cfg()
 VAD_MODEL_PATH = Path(_cfg_str("DICTATION_VAD_MODEL", "vad_model", str(MODELS_DIR_CFG / "silero_vad.onnx")))
 DEFAULT_PARAFORMER_DIR = MODELS_DIR_CFG / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"
 DEFAULT_ZIPFORMER_DIR = MODELS_DIR_CFG / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
@@ -845,7 +874,7 @@ def _detect_display_env() -> dict[str, str]:
 
 
 def _server_auth_headers() -> dict[str, str]:
-    token = os.environ.get("VOICE_API_TOKEN", "")
+    token = os.environ.get("VOICE_API_TOKEN", "").strip() or str(_SERVER_CFG.get("api_token") or "").strip()
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
@@ -2176,7 +2205,7 @@ class ContinuousDictationDaemon:
                 if not getattr(seg, "counted", True):
                     return
                 seg.counted = False
-                if seg.utterance_gen and seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
                     return
             self._pending_segments = max(0, self._pending_segments - 1)
 
@@ -2451,6 +2480,8 @@ class ContinuousDictationDaemon:
                 self._last_vad_end_sample = None
                 self._session_last_text = ""
                 self._pending_segments = 0
+                if getattr(self, "_utterance_gen", 0) == 0:
+                    self._utterance_gen = 1
                 self._zero_audio_frames = 0
                 self._dead_mic_warned = False
                 self._last_rms_level = -1
@@ -2579,8 +2610,7 @@ class ContinuousDictationDaemon:
                 self.previewer.set_active(False)
                 if self.warm_mic:
                     if hasattr(self, "vad") and self.vad is not None:
-                        self.vad.flush()
-                        self._drain_vad_segments()
+                        self._safe_flush_vad()
                     self.flush_requested = False
                 else:
                     self.ondemand_stop.set()
@@ -2760,9 +2790,19 @@ class ContinuousDictationDaemon:
             )
             return False
 
-        self._paste_text(last_text, record_history=False)
+        pasted_ok = self._paste_text(last_text, record_history=False)
         # The re-paste changed the document tail; any stale stitch basis is invalid now.
         self._session_last_text = ""
+        if not pasted_ok:
+            self.hud.update(
+                visible=True,
+                state="error",
+                text="Paste failed",
+                auto_clear_sec=1.4,
+                can_clear=False,
+                can_repaste=False,
+            )
+            return False
         self._emit_haptic("command")
         with self.state_lock:
             still_active = self.active
@@ -3166,12 +3206,19 @@ class ContinuousDictationDaemon:
             if nxt_item is None:
                 return seg, None, True
             nxt_seg = nxt_item if isinstance(nxt_item, CapturedSegment) else CapturedSegment(samples=nxt_item)
-            merged = merge_audio_segments(
-                seg,
-                nxt_seg,
-                max_gap_sec=STITCH_MAX_GAP_SEC,
-                max_duration_sec=STITCH_MAX_DURATION_SEC,
-            )
+            try:
+                merged = merge_audio_segments(
+                    seg,
+                    nxt_seg,
+                    max_gap_sec=STITCH_MAX_GAP_SEC,
+                    max_duration_sec=STITCH_MAX_DURATION_SEC,
+                )
+            except Exception:
+                # The dequeued segment is consumed either way: account it before the
+                # worker's handler drops `seg`, or _pending_segments leaks forever.
+                if isinstance(nxt_item, CapturedSegment):
+                    self._decrement_pending(nxt_seg)
+                raise
             if merged is None:
                 return seg, nxt_item, False
             seg = merged
@@ -3322,11 +3369,13 @@ class ContinuousDictationDaemon:
                     )
                     logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
                     if leading_bs > 0:
-                        if self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs):
+                        paste_ok = self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs)
+                        if paste_ok:
                             self._record_transcript_history(text)
                     else:
-                        self._paste_text(text)
-                    self._session_last_text = text
+                        paste_ok = self._paste_text(text)
+                    # Stitch basis tracks only text that actually reached the document.
+                    self._session_last_text = text if paste_ok else ""
 
                     self._decrement_pending(seg)
                     with self.state_lock:
@@ -3569,9 +3618,10 @@ class ContinuousDictationDaemon:
         for path in candidates:
             try:
                 action = path.read_text(encoding="utf-8").strip().lower()
+            except (OSError, UnicodeError):
                 path.unlink(missing_ok=True)
-            except OSError:
                 continue
+            path.unlink(missing_ok=True)
             if action in ("paste_last", "paste-last", "repaste"):
                 self.paste_last_transcript()
             elif action == "cancel":
@@ -3625,6 +3675,13 @@ class ContinuousDictationDaemon:
                 logger.exception("Daemon cleanup step failed: %s", label)
 
         try:
+            # Sweep stale per-invocation CLI command files from a previous instance:
+            # they must never replay on a later SIGURG in this process.
+            for stale in self.runtime_dir.glob("cli_command*"):
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
             self.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
             try:
                 if self.kbd.open():
@@ -3745,7 +3802,11 @@ class ContinuousDictationDaemon:
             _safe_step("http.close", self.http.close)
             _safe_step("warmup http.close", self._warmup_http.close)
             _safe_step("unlink pid file", lambda: self.pid_file.unlink(missing_ok=True))
-            _safe_step("unlink cli command file", lambda: self.cli_cmd_file.unlink(missing_ok=True))
+            def _unlink_cli_files() -> None:
+                for stale in self.runtime_dir.glob("cli_command*"):
+                    stale.unlink(missing_ok=True)
+
+            _safe_step("unlink cli command files", _unlink_cli_files)
             if self._owns_runtime_dir:
                 _safe_step("remove runtime dir", lambda: shutil.rmtree(self.runtime_dir, ignore_errors=True))
             _safe_step("release instance lock", lambda: os.close(lock_fd))
@@ -3835,6 +3896,7 @@ def test_vad_wav(wav_path: Path, server_url: str, vad_model: Path) -> None:
             f"{server_url.rstrip('/')}/v1/audio/transcriptions",
             files={"file": (f"seg{idx}.wav", buf.getvalue(), "audio/wav")},
             data=form_data,
+            headers=_server_auth_headers(),
             timeout=60.0,
         )
         r.raise_for_status()
