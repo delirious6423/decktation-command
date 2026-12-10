@@ -39,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Emits tactile `HIDIOCSFEATURE` pulses on Valve HID `28DE:1205` (`O_RDWR` with automatic `O_RDONLY` fallback) for dictation start, voice commands, and cancel/clear (`haptics = true`).
 - **Adaptive Short-Command Coalescing, Live Period Stitching & `[vocabulary]` Aliases** ([#4](https://github.com/delirious6423/deckvox/pull/4)):
   - Fast-paths short (`≤ 1.40 s`) clips with a `0.10 s` coalesce wait (vs. `0.35 s` for prose) so standalone voice commands fire `250 ms` faster.
-  - Wired `stitch_transcript_pair()` into the live transcription worker to strip spurious trailing periods across mid-sentence pauses (`1.20 s < gap < 1.50 s`) and lowercase Latin continuations.
+  - Wired `stitch_transcript_pair()` into the live transcription worker to strip spurious trailing periods across mid-sentence pauses (`gap < 1.50 s`) and lowercase Latin continuations.
   - Added deterministic `[vocabulary]` alias replacements in `~/.config/deckvox/config.toml` (case-insensitive whole-word for ASCII, exact for CJK).
 - **Pre-0.3.0 Enhancements Merged Ahead of Stack**:
   - Bilingual `space` / `空白鍵` voice command and uinput `KEY_SPACE` mapping (`0d0872e`).
