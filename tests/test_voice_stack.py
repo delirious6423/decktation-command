@@ -2658,5 +2658,224 @@ class TestSwarmRound3Regression(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+
+class TestSwarmRound4Regression(unittest.TestCase):
+    """Regression tests for bugs confirmed in swarm review round 4."""
+
+    def test_cfg_str_empty_env_overrides_toml_and_strips(self) -> None:
+        with patch.dict(os.environ, {"DICTATION_LANGUAGE_X": ""}, clear=False), patch.dict(
+            dictation_daemon._CFG, {"language": "English"}, clear=True
+        ):
+            self.assertEqual(dictation_daemon._cfg_str("DICTATION_LANGUAGE_X", "language", ""), "")
+        with patch.dict(os.environ, {"DICTATION_MODE_X": " hybrid "}, clear=False):
+            self.assertEqual(dictation_daemon._cfg_str("DICTATION_MODE_X", "mode", "toggle"), "hybrid")
+        with patch.dict(os.environ, {"VOICE_TOKEN_X": ""}, clear=False), patch.dict(
+            voice_server._CFG, {"api_token": "toml-secret"}, clear=True
+        ):
+            self.assertEqual(voice_server._cfg_str("VOICE_TOKEN_X", "api_token", ""), "")
+        # Daemon models/token helpers follow the same presence contract.
+        with patch.dict(dictation_daemon._SERVER_CFG, {"api_token": "toml-secret", "models_dir": "/mnt/m"}, clear=True), patch.dict(
+            dictation_daemon.os.environ, {"VOICE_API_TOKEN": "", "VOICE_MODELS_DIR": ""}, clear=False
+        ):
+            self.assertEqual(dictation_daemon._server_auth_headers(), {})
+            self.assertEqual(dictation_daemon._models_dir_cfg(), dictation_daemon.BASE_DIR / "models")
+
+    def test_worker_survives_hud_failure_in_error_handler(self) -> None:
+        import threading
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.state_lock = threading.Lock()
+        daemon.stop_event = threading.Event()
+        daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+        daemon._pending_segments = 1
+        daemon._utterance_gen = 0
+        daemon._in_speech = False
+        daemon.active = False
+        daemon.server_url = "http://test"
+        daemon.zh_converter = None
+        daemon.http = SimpleNamespace(post=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("net down")))
+        daemon.hud = SimpleNamespace(
+            enabled=True,
+            update=lambda **_kw: (_ for _ in ()).throw(OSError("hud_state write failed")),
+        )
+        daemon.segment_queue.put(
+            dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=None)
+        )
+        daemon.segment_queue.put(None)
+        daemon._transcribe_worker()  # must return, not die with the HUD OSError
+        self.assertEqual(daemon._pending_segments, 0)
+
+    def test_failed_worker_paste_shows_error_not_committed(self) -> None:
+        import threading
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.state_lock = threading.Lock()
+        daemon.stop_event = threading.Event()
+        daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+        daemon._pending_segments = 1
+        daemon._utterance_gen = 0
+        daemon._in_speech = False
+        daemon.active = False
+        daemon._session_last_text = ""
+        daemon._last_pasted_len = 0
+        daemon._last_paste_window_class = ""
+        daemon.transcript_history = dictation_daemon.collections.deque(maxlen=10)
+        daemon.vocab_aliases = {}
+        daemon.zh_converter = None
+        daemon.button = "NONE"
+        daemon.server_url = "http://test"
+        daemon.kbd = SimpleNamespace(available=True)
+        updates: list[dict] = []
+        daemon.hud = SimpleNamespace(update=lambda **kw: updates.append(kw), enabled=False)
+        daemon.http = SimpleNamespace(
+            post=lambda *_a, **_k: SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"text": "hello world", "latency_ms": 1.0, "rtf": 0.1},
+            )
+        )
+        daemon._paste_text = lambda *_a, **_k: False  # type: ignore[method-assign]
+        daemon.segment_queue.put(
+            dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=None)
+        )
+        daemon.segment_queue.put(None)
+        with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.0):
+            daemon._transcribe_worker()
+        self.assertTrue(updates)
+        self.assertEqual(updates[-1]["state"], "error")
+        self.assertEqual(daemon._session_last_text, "")
+
+    def test_voice_paste_last_failure_stops_chain(self) -> None:
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.transcript_history = dictation_daemon.collections.deque([{"text": "old"}], maxlen=10)
+        daemon.last_transcript_file = Path("/nonexistent/last.txt")
+        daemon._paste_text = lambda *_a, **_k: False  # type: ignore[method-assign]
+        daemon._emit_haptic = lambda _k: None  # type: ignore[method-assign]
+        daemon._session_last_text = "prev"
+        daemon.hud = SimpleNamespace(update=lambda **_kw: None, enabled=False)
+        action = voice_commands.VoiceAction("paste_last", "↻ Re-pasted last")
+        self.assertTrue(daemon._run_single_voice_action(action))
+
+    def test_dispatch_unlink_failure_does_not_wedge_drain(self) -> None:
+        import tempfile
+
+        orig_unlink = Path.unlink
+
+        def flaky_unlink(self, missing_ok=False):  # type: ignore[no-untyped-def]
+            if "111" in self.name:
+                raise PermissionError("denied")
+            return orig_unlink(self, missing_ok=missing_ok)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp)
+            (rt / "cli_command.111.1.aaaa").write_text("cancel\n", encoding="utf-8")
+            (rt / "cli_command.222.1.bbbb").write_text("toggle\n", encoding="utf-8")
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.cli_cmd_file = rt / "cli_command"
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.cancel_dictation = lambda: None  # type: ignore[method-assign]
+            with patch.object(Path, "unlink", flaky_unlink):
+                daemon._dispatch_cli_command_file()
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "toggle")
+
+    def test_spoken_count_zero_is_not_a_command(self) -> None:
+        self.assertEqual(voice_commands.parse_voice_commands("backspace 0"), [])
+        self.assertEqual(voice_commands.parse_voice_commands("undo 0"), [])
+        self.assertEqual(voice_commands.parse_voice_commands("move left 0"), [])
+        self.assertEqual(voice_commands.parse_voice_commands("delete 0 words"), [])
+
+    def test_server_chunked_oversize_all_post_paths(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                with patch.object(voice_server, "MAX_BODY_BYTES", 1024):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        async def gen():
+                            yield b"x" * 8192
+
+                        r = await client.post("/v1/models/load", content=gen())
+                        self.assertEqual(r.status_code, 413)
+                        self.assertIn("error", r.json())
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_cli_invalid_url_is_clean_error(self) -> None:
+        import sys
+
+        import voice_cli
+
+        with patch.object(sys, "argv", ["prog", "--url", "http://[::1", "health"]), patch.object(
+            voice_cli.httpx, "get", side_effect=voice_cli.httpx.InvalidURL("bad url")
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                voice_cli.main()
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_qml_elides_from_left_like_native(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        qml = (root / "hud_overlay.qml").read_text(encoding="utf-8")
+        self.assertIn("Text.ElideLeft", qml)
+        self.assertNotIn("Text.ElideRight", qml)
+
+    def test_installer_rejects_bogus_bracketed_host(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": f"{tmp}/.config",
+                "XDG_DATA_HOME": f"{tmp}/.local/share",
+                "VOICE_HOST": "[dead]",
+            }
+            r = subprocess.run(
+                ["bash", str(root / "scripts" / "install-user-service.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_toggle_script_rejects_overflow_pid(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_script = Path(tmp) / "dictation_daemon.py"
+            fake_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            proc = subprocess.Popen([sys.executable, str(fake_script)])
+            try:
+                rt = Path(tmp) / "deckvox"
+                rt.mkdir(mode=0o700)
+                (rt / "dictation.pid").write_text(f"{2**64 + proc.pid}\n", encoding="utf-8")
+                stub_bin = Path(tmp) / "bin"
+                stub_bin.mkdir()
+                stub = stub_bin / "systemctl"
+                stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                stub.chmod(0o755)
+                env = {**os.environ, "XDG_RUNTIME_DIR": tmp, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+                r = subprocess.run(
+                    ["bash", str(root / "scripts" / "dictate-toggle.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIsNone(proc.poll())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -134,6 +134,11 @@ else
   echo "==> Skipping optional Stage-1 live preview model (set SETUP_WITH_PREVIEW=1 to download)"
 fi
 
+if [[ -d "${MODELS_DIR}/${VAD_FILE}" ]]; then
+  echo "ERROR: ${MODELS_DIR}/${VAD_FILE} is a directory; refusing to overwrite it (remove it and rerun)" >&2
+  exit 1
+fi
+
 if [[ -f "${MODELS_DIR}/${VAD_FILE}" ]] && ! verify_sha256 "${MODELS_DIR}/${VAD_FILE}" "${VAD_SHA256}" 2>/dev/null; then
   echo "==> Existing ${VAD_FILE} failed SHA-256 verification; re-downloading"
   rm -f "${MODELS_DIR}/${VAD_FILE}"

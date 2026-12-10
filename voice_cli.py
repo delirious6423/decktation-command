@@ -393,6 +393,8 @@ def main() -> None:
 
     args = parser.parse_args()
     args.url = (args.url or "").strip() or DEFAULT_URL
+    if hasattr(args, "chat_url"):
+        args.chat_url = (args.chat_url or "").strip()
     handlers = {
         "health": cmd_health,
         "load": cmd_load,
@@ -423,7 +425,7 @@ def main() -> None:
     except ValueError as exc:
         print(f"Server returned an invalid response: {exc}", file=sys.stderr)
         sys.exit(1)
-    except httpx.UnsupportedProtocol as exc:
+    except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
         print(f"Invalid server URL {args.url!r}: {exc}", file=sys.stderr)
         sys.exit(1)
 

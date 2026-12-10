@@ -553,10 +553,13 @@ def _parse_count(token: str) -> int | None:
     if token.isdigit():
         # Avoid int() on arbitrarily long digit strings (ValueError past ~4300 digits):
         # anything with more significant digits than the cap saturates at the cap.
+        # A spoken count of 0 is NOT a command (None -> clause fails safe to literal).
         significant = token.lstrip("0")
+        if not significant:
+            return None
         if len(significant) > 2:
             return MAX_REPEAT
-        return max(1, min(int(significant or "0"), MAX_REPEAT))
+        return min(int(significant), MAX_REPEAT)
     return _NUMBER_WORDS.get(token)
 
 
