@@ -17,6 +17,19 @@ VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${VA
 echo "==> Setting up Deckvox in ${PROJECT_DIR}"
 mkdir -p "${MODELS_DIR}"
 
+STAGING_DIR=""
+cleanup_staging() {
+  if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
+    rm -rf "${STAGING_DIR}"
+  fi
+}
+trap cleanup_staging EXIT
+
+if [[ -d "${PROJECT_DIR}/.venv" && ! -x "${PROJECT_DIR}/.venv/bin/python" ]]; then
+  echo "==> Removing broken virtualenv (missing interpreter): ${PROJECT_DIR}/.venv"
+  rm -rf "${PROJECT_DIR}/.venv"
+fi
+
 if [[ -x "${PROJECT_DIR}/.venv/bin/python" ]]; then
   echo "==> Reusing existing virtualenv: ${PROJECT_DIR}/.venv"
 elif command -v uv >/dev/null 2>&1; then
@@ -32,10 +45,18 @@ fi
 if command -v uv >/dev/null 2>&1; then
   uv pip install --python "${PROJECT_DIR}/.venv/bin/python" -e "${PROJECT_DIR}"
 else
+  # uv-created venvs contain no pip; bootstrap it when uv is unavailable on a rerun.
+  if [[ ! -x "${PROJECT_DIR}/.venv/bin/pip" ]]; then
+    "${PROJECT_DIR}/.venv/bin/python" -m ensurepip --upgrade
+  fi
   "${PROJECT_DIR}/.venv/bin/pip" install -e "${PROJECT_DIR}"
 fi
 
 # Pinned SHA-256 for the default downloads (preview archive predates GitHub asset digests).
+# NOTE: the optional preview archive has no upstream-published digest (verified via the
+# GitHub API: only the ASR and VAD assets carry sha256 digests). It is therefore fetched
+# over HTTPS without a checksum pin; the full marker-set presence check above still guards
+# against truncated extractions. Pin a hash here once upstream publishes one.
 ASR_SHA256="393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96"
 VAD_SHA256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 
@@ -51,6 +72,10 @@ verify_sha256() {
     echo "ERROR: SHA-256 mismatch for ${file}" >&2
     echo "  expected: ${expected}" >&2
     echo "  actual  : ${actual}" >&2
+    # Delete the corrupt download: a resumed (curl -C -) rerun would otherwise keep
+    # resuming from the corrupt prefix and mismatch forever.
+    rm -f "${file}"
+    echo "  Removed corrupt download; rerun setup.sh to fetch a fresh copy." >&2
     return 1
   fi
   echo "==> SHA-256 verified: ${file}"
@@ -59,12 +84,20 @@ verify_sha256() {
 download_and_extract() {
   local name="$1"
   local url="$2"
-  local marker="$3"
+  local markers="$3"
   local expected_sha="${4:-}"
   local target="${MODELS_DIR}/${name}"
-  # Presence is judged by an expected marker file, not the directory: an interrupted
-  # extraction leaves a partial directory that must be re-downloaded/re-extracted.
-  if [[ -f "${target}/${marker}" ]]; then
+  # Presence means the FULL file set the loaders need is present (checked with -e so the
+  # tokenizer directory counts): a partial or damaged extraction must be re-fetched.
+  local missing=0
+  local marker
+  for marker in ${markers}; do
+    if [[ ! -e "${target}/${marker}" ]]; then
+      missing=1
+      break
+    fi
+  done
+  if [[ "${missing}" == "0" ]]; then
     echo "==> Model already present: ${target}"
     return
   fi
@@ -75,28 +108,39 @@ download_and_extract() {
   verify_sha256 "${part}" "${expected_sha}"
   mv -f "${part}" "${archive}"
   echo "==> Extracting ${name}..."
-  local staging="${MODELS_DIR}/.staging-${name}"
-  rm -rf "${staging}"
-  mkdir -p "${staging}"
-  tar xf "${archive}" -C "${staging}"
-  rm -rf "${target}"
-  mv "${staging}/${name}" "${target}"
-  rm -rf "${staging}"
-  rm -f "${archive}"
-  if [[ ! -f "${target}/${marker}" ]]; then
-    echo "ERROR: extracted ${name} is missing expected marker ${marker}" >&2
+  STAGING_DIR="$(mktemp -d "${MODELS_DIR}/.staging-XXXXXX")"
+  tar xf "${archive}" -C "${STAGING_DIR}"
+  local first_marker
+  first_marker="$(awk '{print $1}' <<<"${markers}")"
+  if [[ ! -e "${STAGING_DIR}/${name}/${first_marker}" ]]; then
+    echo "ERROR: archive ${archive} did not contain ${name}/${first_marker}; keeping existing target untouched" >&2
     return 1
   fi
+  rm -rf "${target}"
+  mv "${STAGING_DIR}/${name}" "${target}"
+  cleanup_staging
+  STAGING_DIR=""
+  rm -f "${archive}"
+  for marker in ${markers}; do
+    if [[ ! -e "${target}/${marker}" ]]; then
+      echo "ERROR: extracted ${name} is missing expected marker ${marker}" >&2
+      return 1
+    fi
+  done
 }
-
-download_and_extract "${ASR_DIR}" "${ASR_URL}" "conv_frontend.onnx" "${ASR_SHA256}"
+download_and_extract "${ASR_DIR}" "${ASR_URL}" "conv_frontend.onnx encoder.int8.onnx decoder.int8.onnx tokenizer" "${ASR_SHA256}"
 
 if [[ "${WITH_PREVIEW}" == "1" ]]; then
-  download_and_extract "${PREVIEW_DIR}" "${PREVIEW_URL}" "tokens.txt" ""
+  download_and_extract "${PREVIEW_DIR}" "${PREVIEW_URL}" "tokens.txt encoder.int8.onnx decoder.int8.onnx" ""
   # Keep only compact INT8 ONNX weights (~220 MB) and drop FP32 duplicates
   rm -f "${MODELS_DIR}/${PREVIEW_DIR}/encoder.onnx" "${MODELS_DIR}/${PREVIEW_DIR}/decoder.onnx"
 else
   echo "==> Skipping optional Stage-1 live preview model (set SETUP_WITH_PREVIEW=1 to download)"
+fi
+
+if [[ -f "${MODELS_DIR}/${VAD_FILE}" ]] && ! verify_sha256 "${MODELS_DIR}/${VAD_FILE}" "${VAD_SHA256}" 2>/dev/null; then
+  echo "==> Existing ${VAD_FILE} failed SHA-256 verification; re-downloading"
+  rm -f "${MODELS_DIR}/${VAD_FILE}"
 fi
 
 if [[ ! -f "${MODELS_DIR}/${VAD_FILE}" ]]; then

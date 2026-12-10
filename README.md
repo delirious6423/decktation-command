@@ -54,6 +54,15 @@ Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_C
 
 ```toml
 [server]
+host = "127.0.0.1"            # bind address (non-loopback requires api_token below)
+port = 8765                   # server port
+api_token = ""                # optional shared Bearer token; REQUIRED when host is non-loopback
+models_dir = ""               # models root ("" = <repo>/models)
+asr_model = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" # ASR model directory name under models_dir
+enable_asr = true             # false = serve /health only (503 on transcription)
+max_upload_mb = 25            # compressed upload cap (MB)
+max_audio_seconds = 1800      # decoded-audio duration cap (seconds)
+ffmpeg_timeout = 30           # ffmpeg decode timeout (seconds)
 lazy_load = true              # true = don't load Qwen3-ASR until first trigger (~65 MB idle RAM)
 idle_unload_seconds = 90      # auto-unload ASR after N idle seconds (0 = keep resident forever)
 game_auto_unload = true       # auto-unload ASR shortly after a Steam/Proton/Wine game launches
@@ -99,6 +108,14 @@ restore_clipboard = true      # restore prior text or binary image/png clipboard
 paste_shortcut = "auto"       # "auto" (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), "ctrl_v", or "ctrl_shift_v"
 chinese_variant = "none"      # optional OpenCC profile: "none", "s2t", "s2tw", "s2twp", "s2hk", "t2s"
 debug_dump_dir = ""           # opt-in directory to save VAD WAVs + segments.jsonl ("" = off)
+server_url = "http://127.0.0.1:8765" # voice_server base URL (VOICE_SERVER_URL env overrides)
+vad_model = ""                # Silero VAD model path ("" = <models_dir>/silero_vad.onnx)
+preview_model = ""            # Stage-1 streaming preview model dir ("" = auto-detect under models_dir)
+preview_threads = 2           # ONNX threads for the streaming previewer
+paste_with_shift = false      # force Ctrl+Shift+V paste (terminal-style) everywhere
+chimes = true                 # play start/stop chimes via pw-play (false = silent)
+notify = true                 # desktop notifications when HUD is disabled
+voice_commands = true         # parse spoken commands ("backspace", "paste last", ...) instead of dictating them
 
 [vocabulary]
 # Optional deterministic post-ASR replacements (case-insensitive whole-word for ASCII, exact for CJK)
@@ -143,6 +160,9 @@ pytest -v
 ## Upgrading
 ```bash
 git pull --ff-only
+bash scripts/setup.sh                    # refresh venv/deps (idempotent; reuses existing venv/models)
+bash scripts/install-user-service.sh     # REGENERATE systemd units (env forwarding/escaping fixes live here)
+systemctl --user daemon-reload
 systemctl --user restart deckvox-server.service deckvox-daemon.service
 ```
 See [CHANGELOG.md](CHANGELOG.md) for release notes and default changes (in `v0.3.0`, `mode = "hybrid"` and `hud_position = "top"` are now enabled by default unless overridden in `~/.config/deckvox/config.toml`).

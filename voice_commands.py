@@ -519,7 +519,8 @@ _INLINE_EN_RULES: list[tuple[re.Pattern[str], str]] = [
 _ZH_GUARD = r"(?!键|鍵|符|字符|字元|标题|標題)"
 _INLINE_ZH_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\s*新段落" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n\n"),
-    (re.compile(r"\s*(?:換行|换行)" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n"),
+    (re.compile(r"\s*(?:空兩行|空两行)" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n\n"),
+    (re.compile(r"\s*(?:換一行|换一行|空一行|換行|换行)" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n"),
     (re.compile(r"\s*(?:驚嘆號|惊叹号|感嘆號|感叹号)" + _ZH_GUARD + r"[，。！？；：、]?"), "！"),
     (re.compile(r"\s*(?:刪節號|删节号|省略號|省略号)" + _ZH_GUARD + r"[，。！？；：、]?"), "……"),
     (re.compile(r"\s*(?:破折號|破折号)" + _ZH_GUARD + r"[，。！？；：、]?"), "——"),

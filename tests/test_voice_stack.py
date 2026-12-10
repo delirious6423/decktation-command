@@ -1458,7 +1458,11 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertEqual(chimes, [])
 
             # Fast-path short command coalesce wait (<=1.4s waits ~0.08s instead of 0.35s)
-            daemon.cmd_queue.get_nowait()
+            # The aborting "stop" was consumed by start_dictation's rollback; drain if present.
+            try:
+                daemon.cmd_queue.get_nowait()
+            except Exception:
+                pass
             daemon.active = True
             short_cmd_seg = dictation_daemon.CapturedSegment(samples=np.ones(int(0.8 * 16000), dtype=np.float32))
             t1 = time.monotonic()
@@ -1507,9 +1511,14 @@ class TestVoiceCommands(unittest.TestCase):
                 )
             )
             paste_calls: list[tuple[str, int]] = []
-            daemon._paste_text = lambda txt, *, record_history=True, leading_backspaces=0: paste_calls.append(  # type: ignore[method-assign]
-                (txt, leading_backspaces)
-            )
+
+            def _fake_paste(txt, *, record_history=True, leading_backspaces=0):  # type: ignore[no-untyped-def]
+                paste_calls.append((txt, leading_backspaces))
+                daemon._last_paste_window_class = "fake-window"
+                return True
+
+            daemon._paste_text = _fake_paste  # type: ignore[method-assign]
+            daemon._last_paste_window_class = "fake-window"
 
             # Use 2.0s gap on Chunk 2? No: gap=1.30s (> STITCH_MAX_GAP_SEC 1.20s so unmerged in audio,
             # < STITCH_SENTENCE_PAUSE_SEC 1.50s so stitched live via leading_backspaces=2!)
@@ -1519,7 +1528,9 @@ class TestVoiceCommands(unittest.TestCase):
             daemon.segment_queue.put(c2)
             daemon.segment_queue.put(None)
 
-            with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.0):
+            with patch.object(dictation_daemon, "STITCH_MERGE_WAIT_SEC", 0.0), patch.object(
+                dictation_daemon, "detect_active_window_class", return_value="fake-window"
+            ):
                 daemon._transcribe_worker()
 
             self.assertEqual(
@@ -2026,6 +2037,384 @@ class TestSwarmRound1Regression(unittest.TestCase):
             self.assertIn("VOICE_MODELS_DIR", unit)
             self.assertIn("%%n", unit)
             self.assertNotIn("ExecStartPre=/tmp/pwned", unit)
+
+
+
+class TestSwarmRound2Regression(unittest.TestCase):
+    """Regression tests for bugs confirmed in swarm review round 2."""
+
+    def test_pending_decrement_is_generation_scoped_and_single(self) -> None:
+        import threading
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.state_lock = threading.Lock()
+        daemon._pending_segments = 1
+        daemon._utterance_gen = 5
+        stale = dictation_daemon.CapturedSegment(samples=np.ones(8, dtype=np.float32), utterance_gen=3)
+        daemon._decrement_pending(stale)
+        self.assertEqual(daemon._pending_segments, 1)  # stale discard must not steal the new count
+        current = dictation_daemon.CapturedSegment(samples=np.ones(8, dtype=np.float32), utterance_gen=5)
+        daemon._decrement_pending(current)
+        self.assertEqual(daemon._pending_segments, 0)
+        daemon._pending_segments = 1
+        daemon._decrement_pending(current)  # second accounting (exception path) is a no-op
+        self.assertEqual(daemon._pending_segments, 1)
+
+    def test_paste_clipboard_only_keeps_transcript_and_uinput_failure_is_honest(self) -> None:
+        import threading
+
+        def make_daemon(kbd_available: bool, paste_raises: bool):
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon._clip_lock = threading.Lock()
+            daemon._restore_timer = None
+            daemon._saved_clip = None
+            daemon._last_pasted_len = 0
+            daemon._last_pasted_in_terminal = False
+            daemon.transcript_history = dictation_daemon.collections.deque(maxlen=10)
+            daemon.runtime_dir = None
+            daemon.history_file = None
+            daemon.last_transcript_file = None
+
+            def _send_paste(with_shift=False):  # noqa: ARG001
+                if paste_raises:
+                    raise OSError("device gone")
+
+            daemon.kbd = SimpleNamespace(available=kbd_available, send_paste=_send_paste, send_key=lambda *a, **k: None)
+            daemon.clipboard = SimpleNamespace(
+                snapshot=lambda: dictation_daemon.ClipboardSnapshot("text/plain", "orig"),
+                set_text=lambda _t: True,
+                restore=lambda _s: True,
+            )
+            return daemon
+
+        with patch.object(dictation_daemon, "detect_active_window_class", return_value="firefox"):
+            daemon = make_daemon(kbd_available=False, paste_raises=False)
+            self.assertTrue(daemon._paste_text("hello"))
+            self.assertIsNone(daemon._saved_clip)  # transcript intentionally stays on clipboard
+            self.assertIsNone(daemon._restore_timer)
+            self.assertEqual(len(daemon.transcript_history), 1)
+
+            daemon2 = make_daemon(kbd_available=True, paste_raises=True)
+            self.assertFalse(daemon2._paste_text("never pasted"))
+            self.assertEqual(len(daemon2.transcript_history), 0)
+            self.assertIsNotNone(daemon2._restore_timer)  # restore scheduled on failure
+            daemon2._restore_timer.cancel()
+
+    def test_safe_flush_vad_never_raises(self) -> None:
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+
+        def boom():
+            raise RuntimeError("vad gone")
+
+        daemon.vad = SimpleNamespace(flush=boom)
+        daemon._drain_vad_segments = lambda: None  # type: ignore[method-assign]
+        daemon._safe_flush_vad()  # must not propagate
+
+    def test_server_wildcard_bind_health_and_405_envelope(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                with patch.object(voice_server, "HOST_CONFIG", "0.0.0.0"), patch.object(voice_server, "API_TOKEN", ""):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://192.168.1.5:8765") as client:
+                        r = await client.get("/health")
+                        self.assertEqual(r.status_code, 200)  # wildcard bind: any Host, token is the gate
+                        r = await client.post("/health")
+                        self.assertEqual(r.status_code, 405)
+                        self.assertIn("error", r.json())
+                        self.assertIn("allow", {k.lower() for k in r.headers})
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_server_token_nonascii_and_health_auth(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                with patch.object(voice_server, "API_TOKEN", "s3cret"):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        # httpx refuses non-ASCII headers; drive raw ASGI like a raw client.
+                        sent: list[dict] = []
+
+                        async def _send(message) -> None:
+                            sent.append(message)
+
+                        async def _recv() -> dict:
+                            return {"type": "http.request", "body": b"", "more_body": False}
+
+                        scope = {
+                            "type": "http",
+                            "method": "GET",
+                            "path": "/health",
+                            "headers": [
+                                (b"host", b"test"),
+                                (b"authorization", "Bearer café".encode("latin-1")),
+                            ],
+                            "query_string": b"",
+                            "scheme": "http",
+                            "server": ("test", 80),
+                            "client": ("testclient", 50000),
+                        }
+                        await voice_server.app(scope, _recv, _send)
+                        start_msgs = [m for m in sent if m["type"] == "http.response.start"]
+                        self.assertEqual(start_msgs[0]["status"], 401)  # not a 500 from compare_digest
+                        r = await client.get("/health")
+                        self.assertEqual(r.status_code, 401)
+                        r = await client.get("/health", headers={"Authorization": "Bearer s3cret"})
+                        self.assertEqual(r.status_code, 200)
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_server_chunked_oversize_returns_413_envelope(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                with patch.object(voice_server, "MAX_BODY_BYTES", 1024):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        async def gen():
+                            yield b"x" * 4096
+                            yield b"y" * 4096
+
+                        r = await client.post("/v1/audio/transcriptions", content=gen())
+                        self.assertEqual(r.status_code, 413)
+                        self.assertIn("error", r.json())
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_server_failed_load_clears_loading_and_cancelled_load_is_kept(self) -> None:
+        import time as _time
+
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = None
+            voice_server.asr_loading = False
+            try:
+                with patch.object(voice_server, "_load_asr", side_effect=RuntimeError("boom")):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        r = await client.post("/v1/models/load")
+                        self.assertEqual(r.status_code, 503)
+                        self.assertFalse(voice_server.asr_loading)
+
+                def slow_loader():
+                    _time.sleep(0.3)
+                    return FakeASR("late")
+
+                with patch.object(voice_server, "_load_asr", side_effect=slow_loader):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        task = asyncio.ensure_future(client.post("/v1/models/load"))
+                        await asyncio.sleep(0.05)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                        for _ in range(100):
+                            if voice_server.asr_engine is not None:
+                                break
+                            await asyncio.sleep(0.02)
+                        self.assertIsNotNone(voice_server.asr_engine)
+                        self.assertFalse(voice_server.asr_loading)
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_ffmpeg_streamed_cap_rejects_overlong_opus(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            webm = Path(tmp) / "clip.webm"
+            enc = subprocess.run(
+                [ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "2", "-c:a", "libopus", str(webm)],
+                capture_output=True,
+                timeout=30,
+            )
+            if enc.returncode != 0 or not webm.is_file():
+                self.skipTest("libopus encoder unavailable")
+            with patch.object(voice_server, "MAX_AUDIO_SECONDS", 1.0), patch.object(
+                voice_server, "MAX_AUDIO_SAMPLES", 16000
+            ):
+                with self.assertRaises(voice_server.HTTPException) as ctx:
+                    voice_server._decode_to_16k_mono_float32(webm.read_bytes(), "clip.webm")
+                self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_hud_deferred_redraw_reschedules_and_huge_rms_safe(self) -> None:
+        import wayland_hud
+
+        wh = object.__new__(wayland_hud.WaylandHud)
+        wh.visible = True
+        wh.closed = False
+        wh.configured = True
+        wh.surface_id = 10
+        wh.position = "top"
+        wh._mapped_position = "top"
+        wh.width = 960
+        wh.height = 224
+        wh.state = "committed"
+        wh.text = "hi"
+        wh.hint = ""
+        wh.rms_level = -1
+        wh.can_clear = False
+        wh.can_repaste = False
+        wh._clear_hovered = False
+        wh._repaste_hovered = False
+        wh._needs_redraw = False
+        wh._pulse_t0 = 0.0
+        wh.gfx = SimpleNamespace(measure_pill=lambda *a, **k: (100, 50))
+        wh._acquire_buffer = lambda w, h: None  # type: ignore[method-assign]
+        wh._redraw()
+        self.assertTrue(wh._needs_redraw)
+
+        wh2 = object.__new__(wayland_hud.WaylandHud)
+        wh2._registry_id = 7
+        wh2.layer_surface_id = 99
+        wh2.send = lambda *_a, **_k: None  # type: ignore[method-assign]
+        wh2.buffers = {5: SimpleNamespace(busy=True)}
+        wh2._needs_redraw = False
+        wh2._dispatch(5, 0, b"")
+        self.assertFalse(wh2.buffers[5].busy)
+        self.assertTrue(wh2._needs_redraw)
+
+        wh.apply_state({"visible": True, "state": "listening", "rms": 10**400})
+        self.assertEqual(wh.rms_level, -1)
+
+    def test_cli_pid_identity_is_structural(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+
+        import voice_cli
+
+        innocent = subprocess.Popen(["bash", "-c", 'exec -a "vim /x/dictation_daemon.py" sleep 30'])
+        try:
+            self.assertFalse(voice_cli._pid_looks_like_daemon(innocent.pid))
+        finally:
+            innocent.kill()
+            innocent.wait(timeout=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "dictation_daemon.py"
+            script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            daemon_like = subprocess.Popen([sys.executable, str(script)])
+            try:
+                import time as _t
+
+                for _ in range(50):
+                    if voice_cli._pid_looks_like_daemon(daemon_like.pid):
+                        break
+                    _t.sleep(0.02)
+                self.assertTrue(voice_cli._pid_looks_like_daemon(daemon_like.pid))
+            finally:
+                daemon_like.kill()
+                daemon_like.wait(timeout=5)
+
+    def test_cli_history_non_utf8_and_empty_server_url(self) -> None:
+        import argparse
+        import importlib
+        import tempfile
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "deckvox"
+            rt.mkdir(mode=0o700)
+            (rt / "history.json").write_bytes(b"\xff\xfe{}")
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False):
+                with self.assertRaises(SystemExit) as ctx:
+                    voice_cli.cmd_history(argparse.Namespace(json=False))
+                self.assertEqual(ctx.exception.code, 1)
+
+        with patch.dict(os.environ, {"VOICE_SERVER_URL": ""}, clear=False):
+            importlib.reload(voice_cli)
+            try:
+                self.assertTrue(voice_cli.DEFAULT_URL.startswith("http://"))
+            finally:
+                importlib.reload(voice_cli)
+
+    def test_installer_url_injection_ipv6_and_port_validation(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+
+        def run_installer(tmp: str, extra: dict) -> subprocess.CompletedProcess:
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": f"{tmp}/.config",
+                "XDG_DATA_HOME": f"{tmp}/.local/share",
+                **extra,
+            }
+            return subprocess.run(
+                ["bash", str(root / "scripts" / "install-user-service.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r = run_installer(tmp, {"VOICE_SERVER_URL": "http://x\nExecStartPre=/tmp/pwned"})
+            self.assertNotEqual(r.returncode, 0)
+            unit = Path(tmp, ".config/systemd/user/deckvox-daemon.service")
+            self.assertFalse(unit.exists())
+            r = run_installer(tmp, {"VOICE_PORT": "08"})
+            self.assertNotEqual(r.returncode, 0)
+            r = run_installer(tmp, {"VOICE_HOST": "[::1]"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            daemon_unit = Path(tmp, ".config/systemd/user/deckvox-daemon.service").read_text(encoding="utf-8")
+            self.assertIn("http://[::1]:8765", daemon_unit)
+            server_unit = Path(tmp, ".config/systemd/user/deckvox-server.service").read_text(encoding="utf-8")
+            self.assertIn('VOICE_HOST=::1', server_unit)
+
+    def test_toggle_script_rejects_innocent_pid(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        innocent = subprocess.Popen(["bash", "-c", 'exec -a "vim /x/dictation_daemon.py" sleep 30'])
+        try:
+            import time as _t
+
+            _t.sleep(0.2)  # let exec -a settle
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "deckvox"
+                rt.mkdir(mode=0o700)
+                (rt / "dictation.pid").write_text(f"{innocent.pid}\n", encoding="utf-8")
+                stub_bin = Path(tmp) / "bin"
+                stub_bin.mkdir()
+                stub = stub_bin / "systemctl"
+                stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                stub.chmod(0o755)
+                env = {**os.environ, "XDG_RUNTIME_DIR": tmp, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+                env.pop("SYSTEMD_UNIT", None)
+                r = subprocess.run(
+                    ["bash", str(root / "scripts" / "dictate-toggle.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIsNone(innocent.poll())
+        finally:
+            innocent.kill()
+            innocent.wait(timeout=5)
 
 
 if __name__ == "__main__":

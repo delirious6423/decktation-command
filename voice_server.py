@@ -26,8 +26,11 @@ import os
 import re
 import resource
 import secrets
+import select
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -40,6 +43,7 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 try:
     import tomllib  # Python 3.11+
@@ -268,6 +272,7 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
         return asr_engine, True
 
     asr_loading = True
+    detached = False
     try:
         t0 = time.perf_counter()
         loaded = await _await_thread(_load_asr)
@@ -283,11 +288,22 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
         )
         return loaded, False  # type: ignore[return-value]
     except asyncio.CancelledError as exc:
+        detached = True
         task = getattr(exc, "_detached_task", None)
 
         def _finish(_done: asyncio.Task) -> None:
-            global asr_loading
-            asr_loading = False
+            global asr_engine, asr_loading, asr_last_used, asr_last_load_sec
+            try:
+                if not _done.cancelled() and _done.exception() is None and asr_engine is None:
+                    # Keep the finished engine instead of discarding a completed load
+                    # (the next request would otherwise pay a second full load).
+                    asr_engine = _done.result()
+                    asr_last_load_sec = round(time.perf_counter() - t0, 3)
+                    asr_last_used = time.monotonic()
+            except Exception:
+                logger.warning("Detached ASR load failed in background", exc_info=True)
+            finally:
+                asr_loading = False
 
         if task is not None:
             task.add_done_callback(_finish)
@@ -302,11 +318,7 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
         logger.exception("ASR model load failed")
         raise HTTPException(status_code=503, detail="ASR model failed to load; see server logs") from exc
     finally:
-        if asr_loading and asr_engine is not None:
-            asr_loading = False
-        elif asr_engine is None and not any(
-            isinstance(t, asyncio.Task) and not t.done() for t in asyncio.all_tasks()
-        ):
+        if not detached:
             asr_loading = False
 
 
@@ -377,6 +389,15 @@ async def _idle_reaper_loop(stop_event: asyncio.Event) -> None:
                         await _unload_asr_locked(f"game:{game}")
 
 
+def _feed_ffmpeg_stdin(proc: subprocess.Popen, raw_bytes: bytes) -> None:
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(raw_bytes)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
 def _audio_too_long_detail() -> str:
     return f"Audio exceeds the maximum decoded duration ({MAX_AUDIO_SECONDS:.0f}s)."
 
@@ -414,44 +435,85 @@ def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str = "") -> tuple[n
             detail="Audio requires resampling/decoding, but 'ffmpeg' is not installed on PATH.",
         )
 
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "pipe",
-                "-t",
-                f"{MAX_AUDIO_SECONDS:.3f}",
-                "-i",
-                "pipe:0",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-f",
-                "f32le",
-                "pipe:1",
-            ],
-            input=raw_bytes,
-            capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SEC,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out") from exc
+    def _run_ffmpeg_capped() -> tuple[int, bytes, bytes]:
+        """Feed input over stdin; stream stdout and kill past the decoded-size cap.
 
-    if proc.returncode != 0 or not proc.stdout:
-        # Generic client detail: ffmpeg stderr can contain local temp paths/banners.
-        err = (proc.stderr or b"").decode(errors="ignore").strip()
+        Returns (returncode, stdout, stderr). Raises HTTPException 413/408 directly.
+        Stderr goes to a temp file so a chatty ffmpeg cannot deadlock on a full pipe.
+        """
+        with tempfile.TemporaryFile() as err_file:
+            proc = subprocess.Popen(
+                [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "pipe",
+                    "-i",
+                    "pipe:0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-f",
+                    "f32le",
+                    "pipe:1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=err_file,
+            )
+            writer = threading.Thread(
+                target=lambda: _feed_ffmpeg_stdin(proc, raw_bytes),
+                daemon=True,
+            )
+            writer.start()
+            out = bytearray()
+            deadline = time.monotonic() + FFMPEG_TIMEOUT_SEC
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out")
+                    fd = proc.stdout.fileno()  # type: ignore[union-attr]
+                    ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+                    if not ready:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                    if len(out) > max_bytes:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise HTTPException(status_code=413, detail=_audio_too_long_detail())
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except HTTPException:
+                raise
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out") from exc
+            finally:
+                writer.join(timeout=1.0)
+                if proc.poll() is None:
+                    proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+            err_file.seek(0)
+            return proc.returncode or 0, bytes(out), err_file.read()
+
+    returncode, stdout_data, stderr_data = _run_ffmpeg_capped()
+    if returncode != 0 or not stdout_data:
+        err = (stderr_data or b"").decode(errors="ignore").strip()
         if err:
             logger.warning("ffmpeg decode failed: %s", err[:500])
         raise HTTPException(status_code=400, detail="Audio decoding failed; unsupported or corrupt audio.")
-    if len(proc.stdout) > max_bytes:
-        raise HTTPException(status_code=413, detail=_audio_too_long_detail())
-    samples = np.frombuffer(proc.stdout, dtype=np.float32)
+    stdout_data = stdout_data[: len(stdout_data) - (len(stdout_data) % 4)]
+    samples = np.frombuffer(stdout_data, dtype=np.float32)
     return np.ascontiguousarray(samples, dtype=np.float32), 16000
 
 
@@ -539,7 +601,7 @@ async def lifespan(_app: FastAPI):
             await _unload_asr_locked("shutdown")
 
 
-def _openai_error(status_code: int, message: str) -> JSONResponse:
+def _openai_error(status_code: int, message: str, headers: dict | None = None) -> JSONResponse:
     types = {
         401: "authentication_error",
         403: "permission_error",
@@ -550,6 +612,7 @@ def _openai_error(status_code: int, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={"error": {"message": str(message), "type": err_type, "code": status_code}},
+        headers=headers or {},
     )
 
 
@@ -576,41 +639,92 @@ class _GuardMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+        try:
+            await self._guarded(scope, receive, send)
+        except _BodyTooLarge:
+            resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+            await resp(scope, receive, send)
+        except Exception:
+            logger.exception("Guard middleware error")
+            resp = _openai_error(500, "Internal server error")
+            await resp(scope, receive, send)
+
+    async def _guarded(self, scope, receive, send) -> None:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         path = scope.get("path", "")
+        method = scope.get("method", "GET")
 
         host = headers.get("host", "")
-        hostname = urlparse(f"//{host}").hostname or ""
-        allowed_hosts = {"testserver", "test"}
+        hostname = (urlparse(f"//{host}").hostname or "").lower()
+        bind_host = HOST_CONFIG.strip().lower().strip("[]")
+        wildcard_bind = bind_host in ("0.0.0.0", "::", "")
+        allowed_hosts: set[str] = set()
         if _is_loopback_host(HOST_CONFIG):
-            pass  # loopback hostnames allowed below
-        else:
-            allowed_hosts.add(HOST_CONFIG.lower())
-        if hostname and not (_is_loopback_host(hostname) or hostname.lower() in allowed_hosts):
+            # ASGI test transports (httpx.ASGITransport) use these synthetic hosts;
+            # they are only honored in the default loopback configuration.
+            allowed_hosts.update({"testserver", "test"})
+        elif not wildcard_bind:
+            allowed_hosts.add(bind_host)
+        if not hostname:
+            resp = _openai_error(403, "Missing Host header")
+            await resp(scope, receive, send)
+            return
+        if not wildcard_bind and not (_is_loopback_host(hostname) or hostname in allowed_hosts):
             resp = _openai_error(403, f"Host {hostname!r} is not allowed")
             await resp(scope, receive, send)
             return
+        # Wildcard bind (token-protected LAN mode): any Host is accepted; the token is the gate.
 
         origin = headers.get("origin", "")
         if origin:
-            origin_host = urlparse(origin).hostname or ""
-            if not (_is_loopback_host(origin_host) or origin_host.lower() in allowed_hosts):
+            origin_host = (urlparse(origin).hostname or "").lower()
+            if not (_is_loopback_host(origin_host) or origin_host in allowed_hosts or wildcard_bind):
                 resp = _openai_error(403, "Cross-origin requests are not allowed")
                 await resp(scope, receive, send)
                 return
 
-        if API_TOKEN and path != "/health":
+        if API_TOKEN:
             auth = headers.get("authorization", "")
             provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not provided or not secrets.compare_digest(provided, API_TOKEN):
+            # Compare as bytes: str compare_digest raises TypeError on non-ASCII input.
+            provided_b = provided.encode("latin-1", errors="ignore")
+            token_b = API_TOKEN.encode("utf-8", errors="ignore")
+            if not provided_b or not secrets.compare_digest(provided_b, token_b):
                 resp = _openai_error(401, "Missing or invalid API token")
                 await resp(scope, receive, send)
                 return
 
-        content_length = headers.get("content-length", "")
-        if content_length.isdigit() and int(content_length) > MAX_BODY_BYTES:
+        content_length = headers.get("content-length", "").strip()
+        has_cl = content_length.isascii() and content_length.isdigit() and len(content_length) <= 18
+        if has_cl and int(content_length) > MAX_BODY_BYTES:
             resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
             await resp(scope, receive, send)
+            return
+
+        # Chunked multipart (no Content-Length): bounded pre-read so the 413 decision is
+        # ours, not Starlette's form-parser error conversion. Legit clients send a
+        # Content-Length, so this path stays off the hot path; the buffer is cap-bounded.
+        if method == "POST" and path == "/v1/audio/transcriptions" and not has_cl:
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message.get("type") != "http.request":
+                    break
+                body.extend(message.get("body", b""))
+                if len(body) > MAX_BODY_BYTES:
+                    raise _BodyTooLarge()
+                if not message.get("more_body", False):
+                    break
+            replayed = False
+
+            async def replay_receive():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return {"type": "http.disconnect"}
+
+            await self.app(scope, replay_receive, send)
             return
 
         seen = 0
@@ -624,20 +738,23 @@ class _GuardMiddleware:
                     raise _BodyTooLarge()
             return message
 
-        try:
-            await self.app(scope, counting_receive, send)
-        except _BodyTooLarge:
-            resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
-            await resp(scope, receive, send)
-
+        await self.app(scope, counting_receive, send)
 
 app = FastAPI(title="Deckvox Local ASR Server", version=__version__, lifespan=lifespan)
 app.add_middleware(_GuardMiddleware)
 
 
-@app.exception_handler(HTTPException)
-async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-    return _openai_error(exc.status_code, str(exc.detail))
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    # Registered for the starlette class so routing errors (405 etc.) raised by the
+    # router also get the envelope (and their Allow header forwarded).
+    return _openai_error(exc.status_code, str(exc.detail), headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled server error: %s", exc)
+    return _openai_error(500, "Internal server error")
 
 
 @app.exception_handler(RequestValidationError)

@@ -21,12 +21,14 @@ import io
 import json
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
@@ -34,7 +36,7 @@ import numpy as np
 import soundfile as sf
 
 __version__ = "0.3.0"
-DEFAULT_URL = os.environ.get("VOICE_SERVER_URL", "http://127.0.0.1:8765")
+DEFAULT_URL = os.environ.get("VOICE_SERVER_URL") or "http://127.0.0.1:8765"
 
 
 def _auth_headers() -> dict[str, str]:
@@ -58,7 +60,17 @@ def _pid_looks_like_daemon(pid: int) -> bool:
     except OSError:
         return False
     parts = [p.decode(errors="ignore") for p in cmdline.split(b"\x00") if p]
-    return any("dictation_daemon" in part or Path(part).name == "deckvox-daemon" for part in parts)
+    if not parts:
+        return False
+    # Structural match only: argv[0] is the daemon/console script (direct/shebang launch),
+    # or argv[0] is a Python interpreter and argv[1] is the daemon script. A mere mention
+    # of the filename in some other process's arguments (editor, grep, tail) must not
+    # match — an editor's argv[1] is also the file path, so the interpreter check matters.
+    if " " not in parts[0] and Path(parts[0]).name in ("deckvox-daemon", "dictation_daemon.py"):
+        return True
+    if len(parts) >= 2 and re.fullmatch(r"python(\d+(\.\d+)*)?", Path(parts[0]).name):
+        return Path(parts[1]).name == "dictation_daemon.py"
+    return False
 
 
 def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
@@ -104,16 +116,15 @@ def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
 def _send_daemon_action(action: str) -> bool:
     rt = _runtime_dir()
     rt.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cmd_file = rt / "cli_command"
-    # Per-invocation unique temp name: concurrent CLI calls must not race on one shared
-    # .tmp path (one call's os.replace can strand or overwrite another's command).
-    tmp_file = rt / f"cli_command.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    # Per-invocation unique command file (timestamp-ordered), drained by the daemon on
+    # SIGURG. A shared cli_command path races: concurrent calls overwrite each other and
+    # one call's failure cleanup can unlink another call's successfully-sent command.
+    cmd_file = rt / f"cli_command.{time.time_ns()}.{os.getpid()}.{secrets.token_hex(4)}"
     try:
-        tmp_file.write_text(f"{action}\n", encoding="utf-8")
-        os.chmod(tmp_file, 0o600)
-        os.replace(tmp_file, cmd_file)
+        cmd_file.write_text(f"{action}\n", encoding="utf-8")
+        os.chmod(cmd_file, 0o600)
     except OSError:
-        tmp_file.unlink(missing_ok=True)
+        cmd_file.unlink(missing_ok=True)
         return False
     sig_num = getattr(signal, "SIGURG", signal.SIGUSR1)
     sent = False
@@ -171,8 +182,12 @@ def cmd_paste_last(_args: argparse.Namespace) -> None:
         return
     last_file = _runtime_dir() / "last_transcript.txt"
     if last_file.is_file():
-        print(last_file.read_text(encoding="utf-8"))
-        return
+        try:
+            print(last_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            pass
+        else:
+            return
     print("No recent transcript available (and Deckvox daemon is not running).", file=sys.stderr)
     sys.exit(1)
 
@@ -182,7 +197,11 @@ def cmd_history(args: argparse.Namespace) -> None:
     if not hist_file.is_file():
         print("[]")
         return
-    raw = hist_file.read_text(encoding="utf-8")
+    try:
+        raw = hist_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        print("History file is corrupt or unreadable.", file=sys.stderr)
+        sys.exit(1)
     if getattr(args, "json", False):
         print(raw)
         return
