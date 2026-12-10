@@ -32,8 +32,9 @@ _STRIP_PUNCT_RE = re.compile(r"^[\s\.,!?;:，。！？；：、\"'“”‘’�
 _POLITE_PREFIX_RE = re.compile(r"^(?:(?:please|can you|could you)\s+|(?:幫我|帮我|請幫我|请帮我|請|请)\s*)")
 
 # Connectors used to split multi-step command chains (e.g. "全選、複製、再貼上" / "select all and copy then paste")
+# Bare 再 must not split the standalone paste-last commands 再贴一次 / 再貼一次 (the negative lookahead).
 _CHAIN_SPLIT_RE = re.compile(
-    r"\s*(?:[、，,;；]+|\band\s+then\b|\bthen\b|\band\b|然後再|然后再|接著再|接着再|之後再|之后再|然後|然后|接著|接着|之後|之后|最後|最后|再|並|并)\s*"
+    r"\s*(?:[、，,;；]+|\band\s+then\b|\bthen\b|\band\b|然後再|然后再|接著再|接着再|之後再|之后再|然後|然后|接著|接着|之後|之后|最後|最后|再(?!贴一次|貼一次)|並|并)\s*"
 )
 
 MAX_CHAIN_STEPS = 8
@@ -491,16 +492,18 @@ STANDALONE_PUNCTUATION: dict[str, str] = {
 }
 
 # Unambiguous inline English punctuation phrases (longest first)
+# Trailing classes include CJK punctuation so "question mark。" does not leave a doubled 。
+_EN_TRAIL = r"[\.,!?;:，。！？；：、]*"
 _INLINE_EN_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\s*\bnew paragraph\b[\.,!?;:]*\s*", re.IGNORECASE), "\n\n"),
-    (re.compile(r"\s*\b(?:new line|next line)\b[\.,!?;:]*\s*", re.IGNORECASE), "\n"),
-    (re.compile(r"\s*\b(?:exclamation mark|exclamation point)\b[\.,!?;:]*", re.IGNORECASE), "!"),
-    (re.compile(r"\s*\bquestion mark\b[\.,!?;:]*", re.IGNORECASE), "?"),
-    (re.compile(r"\s*\bfull stop\b[\.,!?;:]*", re.IGNORECASE), "."),
-    (re.compile(r"\s*\bsemicolon\b[\.,!?;:]*", re.IGNORECASE), ";"),
-    (re.compile(r"\s*\bcolon\b[\.,!?;:]*", re.IGNORECASE), ":"),
-    (re.compile(r"\s*\bcomma\b[\.,!?;:]*", re.IGNORECASE), ","),
-    (re.compile(r"\s*\b(?:ellipsis|dot dot dot)\b[\.,!?;:]*", re.IGNORECASE), "..."),
+    (re.compile(r"\s*\bnew paragraph\b" + _EN_TRAIL + r"\s*", re.IGNORECASE), "\n\n"),
+    (re.compile(r"\s*\b(?:new line|next line)\b" + _EN_TRAIL + r"\s*", re.IGNORECASE), "\n"),
+    (re.compile(r"\s*\b(?:exclamation mark|exclamation point)\b" + _EN_TRAIL, re.IGNORECASE), "!"),
+    (re.compile(r"\s*\bquestion mark\b" + _EN_TRAIL, re.IGNORECASE), "?"),
+    (re.compile(r"\s*\bfull stop\b" + _EN_TRAIL, re.IGNORECASE), "."),
+    (re.compile(r"\s*\bsemicolon\b" + _EN_TRAIL, re.IGNORECASE), ";"),
+    (re.compile(r"\s*\bcolon\b" + _EN_TRAIL, re.IGNORECASE), ":"),
+    (re.compile(r"\s*\bcomma\b" + _EN_TRAIL, re.IGNORECASE), ","),
+    (re.compile(r"\s*\b(?:ellipsis|dot dot dot)\b" + _EN_TRAIL, re.IGNORECASE), "..."),
     (re.compile(r"\b(?:open quote|begin quote)\b\s*", re.IGNORECASE), '"'),
     (re.compile(r"\s*\b(?:close quote|end quote)\b", re.IGNORECASE), '"'),
     (re.compile(r"\b(?:open parenthesis|left paren)\b\s*", re.IGNORECASE), "("),
@@ -510,26 +513,30 @@ _INLINE_EN_RULES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 # Unambiguous inline Chinese punctuation terms (longest first; note "分段" is standalone-only to avoid false positives)
+# Leading consumption is whitespace-only: consuming preceding sentence punctuation would eat a real
+# 。/， (e.g. "你好。逗号世界"); duplicated punctuation is collapsed by the cleanup pass instead.
+# The suffix guard keeps technical vocabulary intact ("换行符", "逗号键", "新段落标题" stay literal).
+_ZH_GUARD = r"(?!键|鍵|符|字符|字元|标题|標題)"
 _INLINE_ZH_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"[，。！？；：、\s]*新段落[，。！？；：、\s]*"), "\n\n"),
-    (re.compile(r"[，。！？；：、\s]*(?:換行|换行)[，。！？；：、\s]*"), "\n"),
-    (re.compile(r"[，。！？；：、\s]*(?:驚嘆號|惊叹号|感嘆號|感叹号)[，。！？；：、]?"), "！"),
-    (re.compile(r"[，。！？；：、\s]*(?:刪節號|删节号|省略號|省略号)[，。！？；：、]?"), "……"),
-    (re.compile(r"[，。！？；：、\s]*(?:破折號|破折号)[，。！？；：、]?"), "——"),
-    (re.compile(r"[，。！？；：、\s]*(?:左書名號|左书名号)\s*"), "《"),
-    (re.compile(r"\s*(?:右書名號|右书名号)[，。！？；：、]?"), "》"),
-    (re.compile(r"[，。！？；：、\s]*(?:左括號|左括号)\s*"), "（"),
-    (re.compile(r"\s*(?:右括號|右括号)[，。！？；：、]?"), "）"),
-    (re.compile(r"[，。！？；：、\s]*左引號\s*"), "「"),
-    (re.compile(r"\s*右引號[，。！？；：、]?"), "」"),
-    (re.compile(r"[，。！？；：、\s]*左引号\s*"), "“"),
-    (re.compile(r"\s*右引号[，。！？；：、]?"), "”"),
-    (re.compile(r"[，。！？；：、\s]*(?:句號|句号)[，。！？；：、]?"), "。"),
-    (re.compile(r"[，。！？；：、\s]*(?:逗號|逗号)[，。！？；：、]?"), "，"),
-    (re.compile(r"[，。！？；：、\s]*(?:問號|问号)[，。！？；：、]?"), "？"),
-    (re.compile(r"[，。！？；：、\s]*(?:頓號|顿号)[，。！？；：、]?"), "、"),
-    (re.compile(r"[，。！？；：、\s]*(?:冒號|冒号)[，。！？；：、]?"), "："),
-    (re.compile(r"[，。！？；：、\s]*(?:分號|分号)[，。！？；：、]?"), "；"),
+    (re.compile(r"\s*新段落" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n\n"),
+    (re.compile(r"\s*(?:換行|换行)" + _ZH_GUARD + r"[，。！？；：、\s]*"), "\n"),
+    (re.compile(r"\s*(?:驚嘆號|惊叹号|感嘆號|感叹号)" + _ZH_GUARD + r"[，。！？；：、]?"), "！"),
+    (re.compile(r"\s*(?:刪節號|删节号|省略號|省略号)" + _ZH_GUARD + r"[，。！？；：、]?"), "……"),
+    (re.compile(r"\s*(?:破折號|破折号)" + _ZH_GUARD + r"[，。！？；：、]?"), "——"),
+    (re.compile(r"\s*(?:左書名號|左书名号)" + _ZH_GUARD + r"\s*"), "《"),
+    (re.compile(r"\s*(?:右書名號|右书名号)" + _ZH_GUARD + r"[，。！？；：、]?"), "》"),
+    (re.compile(r"\s*(?:左括號|左括号)" + _ZH_GUARD + r"\s*"), "（"),
+    (re.compile(r"\s*(?:右括號|右括号)" + _ZH_GUARD + r"[，。！？；：、]?"), "）"),
+    (re.compile(r"\s*左引號" + _ZH_GUARD + r"\s*"), "「"),
+    (re.compile(r"\s*右引號" + _ZH_GUARD + r"[，。！？；：、]?"), "」"),
+    (re.compile(r"\s*左引号" + _ZH_GUARD + r"\s*"), "“"),
+    (re.compile(r"\s*右引号" + _ZH_GUARD + r"[，。！？；：、]?"), "”"),
+    (re.compile(r"\s*(?:句號|句号)" + _ZH_GUARD + r"[，。！？；：、]?"), "。"),
+    (re.compile(r"\s*(?:逗號|逗号)" + _ZH_GUARD + r"[，。！？；：、]?"), "，"),
+    (re.compile(r"\s*(?:問號|问号)" + _ZH_GUARD + r"[，。！？；：、]?"), "？"),
+    (re.compile(r"\s*(?:頓號|顿号)" + _ZH_GUARD + r"[，。！？；：、]?"), "、"),
+    (re.compile(r"\s*(?:冒號|冒号)" + _ZH_GUARD + r"[，。！？；：、]?"), "："),
+    (re.compile(r"\s*(?:分號|分号)" + _ZH_GUARD + r"[，。！？；：、]?"), "；"),
 ]
 
 
@@ -538,9 +545,17 @@ def _normalize_command(text: str) -> str:
     return " ".join(cleaned.lower().split())
 
 
+MAX_REPEAT = 20
+
+
 def _parse_count(token: str) -> int | None:
     if token.isdigit():
-        return max(1, min(int(token), 50))
+        # Avoid int() on arbitrarily long digit strings (ValueError past ~4300 digits):
+        # anything with more significant digits than the cap saturates at the cap.
+        significant = token.lstrip("0")
+        if len(significant) > 2:
+            return MAX_REPEAT
+        return max(1, min(int(significant or "0"), MAX_REPEAT))
     return _NUMBER_WORDS.get(token)
 
 
@@ -591,8 +606,7 @@ def _parse_single_clause(norm: str, allow_chain_only: bool = False) -> VoiceActi
             token = next((g for g in m.groups() if g is not None), "")
             count = _parse_count(token)
             if count is not None:
-                capped = min(count, 20)
-                return VoiceAction("key", f"{label} ×{capped}", key=key, ctrl=ctrl, shift=shift, repeat=capped)
+                return VoiceAction("key", f"{label} ×{count}", key=key, ctrl=ctrl, shift=shift, repeat=count)
 
     return None
 
@@ -607,9 +621,14 @@ def parse_voice_commands(text: str) -> list[VoiceAction]:
     if not norm:
         return []
 
-    # Strip optional polite prefix ("幫我", "請", "please") only if remainder parses cleanly
-    stripped = _POLITE_PREFIX_RE.sub("", norm).strip()
-    candidate = stripped or norm
+    # Strip optional polite prefix ("幫我", "請", "please") only if remainder parses cleanly.
+    # Iterate so doubled prefixes ("please please copy", "please can you copy") also resolve.
+    candidate = norm
+    for _ in range(3):
+        stripped = _POLITE_PREFIX_RE.sub("", candidate).strip()
+        if not stripped or stripped == candidate:
+            break
+        candidate = stripped
 
     single = _parse_single_clause(candidate, allow_chain_only=False)
     if single is not None:
@@ -638,7 +657,11 @@ def parse_voice_command(text: str) -> VoiceAction | None:
 def apply_spoken_punctuation(text: str) -> str:
     """Convert standalone or inline English/Chinese spoken punctuation into symbols."""
     norm = _normalize_command(text)
-    if norm in STANDALONE_PUNCTUATION:
+    # Standalone fast-path only when there is no leading punctuation to preserve:
+    # "... full stop" must keep its ellipsis (inline rules below handle the rest).
+    collapsed = " ".join(text.strip().lower().split())
+    has_leading_punct = bool(collapsed) and collapsed[0] in ".,!?;:，。！？；：、\"'“”‘’「」"
+    if norm in STANDALONE_PUNCTUATION and not has_leading_punct:
         return STANDALONE_PUNCTUATION[norm]
 
     out = text
@@ -652,6 +675,9 @@ def apply_spoken_punctuation(text: str) -> str:
     out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
     out = re.sub(r"([，。！？；：、])\1+", r"\1", out)
     out = re.sub(r" +([,\.!?;:])", r"\1", out)
+    out = re.sub(r" +([(])", r"\1", out)
     out = re.sub(r"([，。！？；：、])[ \t]+", r"\1", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
+    # A leading hashtag rule replacement (" #tag") must not leave a leading space at string start.
+    out = out.lstrip(" \t")
     return out

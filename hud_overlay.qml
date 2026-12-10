@@ -4,6 +4,12 @@ import org.kde.layershell 1.0 as LayerShell
 
 Window {
     id: root
+    // NOTE (known QML-fallback limitation): QtQuick Window exposes no `mask` property to
+    // QML and LayerShellQt's QML attached type has no input-shape property, so the
+    // fallback surface's input region covers the whole pill (clicks on the pill's
+    // non-button areas are swallowed instead of reaching windows below). The native
+    // wayland_hud.py path sets per-button wl_regions and does not have this issue;
+    // the QML window is kept pill-sized to limit the affected area.
     visible: hudVisible
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
@@ -33,7 +39,7 @@ Window {
     property int hudRms: -1               // -1 = omitted, 0..8 = live audio RMS bucket
     property string lastRawJson: ""
     property string stateFileUrl: Qt.application.arguments.length > 1
-        ? ("file://" + Qt.application.arguments[Qt.application.arguments.length - 1])
+        ? ("file://" + Qt.application.arguments[Qt.application.arguments.length - 1].split("/").map(encodeURIComponent).join("/"))
         : ""
 
     function accentColor() {
@@ -77,7 +83,7 @@ Window {
                     if (!body || body.length === 0 || body === root.lastRawJson) return
                     try {
                         var data = JSON.parse(body)
-                        root.lastRawJson = body
+                        if (!data || typeof data !== "object") return
                         root.hudVisible = !!data.visible
                         root.hudState = data.state || "idle"
                         root.hudText = data.text || ""
@@ -88,6 +94,9 @@ Window {
                         if (data.position === "top" || data.position === "bottom") {
                             root.hudPosition = data.position
                         }
+                        // Mark consumed only after every assignment succeeded, so a
+                        // malformed/non-object body cannot poison the dedup marker.
+                        root.lastRawJson = body
                     } catch (e) {
                         // Ignore transient read error
                     }

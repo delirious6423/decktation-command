@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -27,6 +30,9 @@ jobs:
 
       - name: Lint with ruff
         run: ruff check voice_server.py dictation_daemon.py voice_commands.py voice_cli.py wayland_hud.py tests
+
+      - name: Shell syntax check
+        run: bash -n scripts/setup.sh scripts/install-user-service.sh scripts/dictate-toggle.sh
 
       - name: Run unit tests
         run: pytest -v

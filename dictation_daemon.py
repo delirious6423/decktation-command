@@ -63,7 +63,10 @@ import voice_commands
 try:
     import tomllib  # Python 3.11+
 except ImportError:  # pragma: no cover
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib  # Python 3.10 (declared dependency in pyproject)
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 __version__ = "0.3.0"
 
@@ -121,21 +124,40 @@ def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
     val = _CFG.get(toml_key)
     if isinstance(val, bool):
         return val
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off", "")
+    if isinstance(val, int):
+        return bool(val)
     return default
 
 
 def _cfg_float(env_key: str, toml_key: str, default: float) -> float:
-    if env_key in os.environ:
-        return float(os.environ[env_key])
-    val = _CFG.get(toml_key)
-    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+    """Parse a finite float from env or TOML (quoted numeric strings coerced too);
+    warn and fall back to the default on bad values instead of crashing at import."""
+    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("Invalid numeric value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("Non-finite numeric value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    return value
 
 
 def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
-    if env_key in os.environ:
-        return int(os.environ[env_key])
-    val = _CFG.get(toml_key)
-    return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw) if isinstance(raw, int) else int(float(raw))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Invalid integer value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    return value
 
 
 VAD_MODEL_PATH = Path(_cfg_str("DICTATION_VAD_MODEL", "vad_model", str(BASE_DIR / "models" / "silero_vad.onnx")))
@@ -736,24 +758,48 @@ class UInputPasteKeyboard:
             if not self.available or self.fd is None:
                 return
             for _ in range(max(1, repeat)):
-                if ctrl:
-                    self._emit(EV_KEY, KEY_LEFTCTRL, 1)
-                if shift:
-                    self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
-                if ctrl or shift:
+                ctrl_held = False
+                shift_held = False
+                try:
+                    if ctrl:
+                        self._emit(EV_KEY, KEY_LEFTCTRL, 1)
+                        ctrl_held = True
+                    if shift:
+                        self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
+                        shift_held = True
+                    if ctrl or shift:
+                        self._emit(EV_SYN, SYN_REPORT, 0)
+                        time.sleep(0.008)
+
+                    self._emit(EV_KEY, keycode, 1)
                     self._emit(EV_SYN, SYN_REPORT, 0)
-                    time.sleep(0.008)
+                    time.sleep(0.012)
 
-                self._emit(EV_KEY, keycode, 1)
-                self._emit(EV_SYN, SYN_REPORT, 0)
-                time.sleep(0.012)
-
-                self._emit(EV_KEY, keycode, 0)
-                if shift:
-                    self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
-                if ctrl:
-                    self._emit(EV_KEY, KEY_LEFTCTRL, 0)
-                self._emit(EV_SYN, SYN_REPORT, 0)
+                    self._emit(EV_KEY, keycode, 0)
+                    if shift:
+                        self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
+                        shift_held = False
+                    if ctrl:
+                        self._emit(EV_KEY, KEY_LEFTCTRL, 0)
+                        ctrl_held = False
+                    self._emit(EV_SYN, SYN_REPORT, 0)
+                finally:
+                    # Never leave a modifier stuck down if a write failed mid-chord.
+                    if shift_held:
+                        try:
+                            self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
+                        except Exception:
+                            pass
+                    if ctrl_held:
+                        try:
+                            self._emit(EV_KEY, KEY_LEFTCTRL, 0)
+                        except Exception:
+                            pass
+                    if ctrl_held or shift_held:
+                        try:
+                            self._emit(EV_SYN, SYN_REPORT, 0)
+                        except Exception:
+                            pass
                 if repeat > 1:
                     time.sleep(0.008)
 
@@ -799,8 +845,11 @@ def _detect_display_env() -> dict[str, str]:
 
 def _dbus_env() -> dict[str, str]:
     env = os.environ.copy()
+    for key, value in _detect_display_env().items():
+        env.setdefault(key, value)
     if "DBUS_SESSION_BUS_ADDRESS" not in env:
-        bus = f"/run/user/{os.getuid()}/bus"
+        xdg_rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        bus = os.path.join(xdg_rt, "bus")
         if os.path.exists(bus):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     return env
@@ -825,73 +874,82 @@ class ClipboardBackend:
         self.xclip = shutil.which("xclip")
         self.xsel = shutil.which("xsel")
 
+    def _env(self) -> dict[str, str]:
+        """Environment for clipboard tools, merged with discovered display env.
+
+        Hooks the same socket discovery the rest of the daemon uses (_detect_display_env),
+        so early-boot runs before Plasma exports WAYLAND_DISPLAY still use wl-clipboard
+        instead of silently falling back (or failing) in the clipboard backend only.
+        """
+        env = os.environ.copy()
+        env.update(_detect_display_env())
+        return env
+
+    def _run(self, argv: list[str], **kwargs):  # type: ignore[no-untyped-def]
+        """subprocess.run that returns None on launch/timeout failures instead of raising."""
+        kwargs.setdefault("timeout", 2.0)
+        kwargs.setdefault("check", False)
+        if "env" not in kwargs:
+            kwargs["env"] = self._env()
+        try:
+            return subprocess.run(argv, **kwargs)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Clipboard command %s failed: %s", argv[0] if argv else "?", exc)
+            return None
+
     def snapshot(self) -> ClipboardSnapshot | None:
-        """Capture current clipboard contents including binary images (up to 8 MB) so screenshots survive."""
-        if self.wl_paste and os.environ.get("WAYLAND_DISPLAY"):
-            types_proc = subprocess.run(
+        """Capture current clipboard contents including binary images (up to 8 MB) so screenshots survive.
+
+        A binary fetch failure or oversize (>8 MB) never aborts the snapshot: it falls through
+        to the text/plain content when available, instead of returning None and letting the
+        paste overwrite (and permanently lose) the user's clipboard with no restore possible.
+        """
+        env = self._env()
+        if self.wl_paste and env.get("WAYLAND_DISPLAY"):
+            types_proc = self._run(
                 [self.wl_paste, "--list-types"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
-                check=False,
             )
-            if types_proc.returncode == 0:
+            if types_proc is not None and types_proc.returncode == 0:
                 types = set(types_proc.stdout.splitlines())
-                for mime in BINARY_CLIP_MIMES:
-                    if mime in types:
-                        raw_proc = subprocess.run(
-                            [self.wl_paste, "--type", mime],
-                            capture_output=True,
-                            text=False,
-                            timeout=2.0,
-                            check=False,
-                        )
-                        if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
-                            return ClipboardSnapshot(mime=mime, data=raw_proc.stdout)
-                        return None
-                if any(t.startswith("image/") for t in types):
-                    img_mime = sorted(t for t in types if t.startswith("image/"))[0]
-                    raw_proc = subprocess.run(
-                        [self.wl_paste, "--type", img_mime],
+                binary_candidates = [m for m in BINARY_CLIP_MIMES if m in types]
+                binary_candidates += sorted(t for t in types if t.startswith("image/") and t not in binary_candidates)
+                for mime in binary_candidates:
+                    raw_proc = self._run(
+                        [self.wl_paste, "--type", mime],
                         capture_output=True,
                         text=False,
-                        timeout=2.0,
-                        check=False,
                     )
-                    if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
-                        return ClipboardSnapshot(mime=img_mime, data=raw_proc.stdout)
-                    return None
-                val = subprocess.run(
+                    if raw_proc is not None and raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
+                        return ClipboardSnapshot(mime=mime, data=raw_proc.stdout)
+                    logger.warning("Could not snapshot binary clipboard %s; falling back to text snapshot", mime)
+                val = self._run(
                     [self.wl_paste, "--no-newline"],
                     capture_output=True,
                     text=True,
-                    timeout=2.0,
-                    check=False,
                 )
-                return ClipboardSnapshot(mime="text/plain", data=val.stdout) if val.returncode == 0 else None
+                if val is not None and val.returncode == 0:
+                    return ClipboardSnapshot(mime="text/plain", data=val.stdout)
 
-        if self.xclip and os.environ.get("DISPLAY"):
-            tgt_proc = subprocess.run(
+        if self.xclip and env.get("DISPLAY"):
+            tgt_proc = self._run(
                 [self.xclip, "-selection", "clipboard", "-t", "TARGETS", "-o"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
-                check=False,
             )
-            if tgt_proc.returncode == 0:
+            if tgt_proc is not None and tgt_proc.returncode == 0:
                 targets = set(tgt_proc.stdout.splitlines())
                 for mime in BINARY_CLIP_MIMES:
                     if mime in targets:
-                        raw_proc = subprocess.run(
+                        raw_proc = self._run(
                             [self.xclip, "-selection", "clipboard", "-t", mime, "-o"],
                             capture_output=True,
                             text=False,
-                            timeout=2.0,
-                            check=False,
                         )
-                        if raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
+                        if raw_proc is not None and raw_proc.returncode == 0 and 0 < len(raw_proc.stdout) <= MAX_BINARY_CLIP_BYTES:
                             return ClipboardSnapshot(mime=mime, data=raw_proc.stdout)
-                        return None
+                        logger.warning("Could not snapshot X11 clipboard %s; falling back to text snapshot", mime)
 
         plain = self.get_text_if_plain()
         return ClipboardSnapshot(mime="text/plain", data=plain) if plain is not None else None
@@ -910,107 +968,94 @@ class ClipboardBackend:
     def set_binary(self, mime: str, data: bytes) -> bool:
         if not data:
             return False
-        if self.wl_copy and os.environ.get("WAYLAND_DISPLAY"):
-            proc = subprocess.run(
+        env = self._env()
+        if self.wl_copy and env.get("WAYLAND_DISPLAY"):
+            proc = self._run(
                 [self.wl_copy, "--type", mime],
                 input=data,
                 text=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
-        if self.xclip and os.environ.get("DISPLAY"):
-            proc = subprocess.run(
+        if self.xclip and env.get("DISPLAY"):
+            proc = self._run(
                 [self.xclip, "-selection", "clipboard", "-t", mime, "-i"],
                 input=data,
                 text=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
         return False
 
     def get_text_if_plain(self) -> str | None:
         """Return current plain-text clipboard, or None if non-text/binary (e.g. image) to avoid clobbering."""
-        if self.wl_paste and os.environ.get("WAYLAND_DISPLAY"):
-            types_proc = subprocess.run(
+        env = self._env()
+        if self.wl_paste and env.get("WAYLAND_DISPLAY"):
+            types_proc = self._run(
                 [self.wl_paste, "--list-types"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
-                check=False,
             )
-            if types_proc.returncode == 0:
+            if types_proc is not None and types_proc.returncode == 0:
                 types = set(types_proc.stdout.splitlines())
                 if any(t.startswith("image/") or t == "text/uri-list" for t in types):
                     return None
-                val = subprocess.run(
+                val = self._run(
                     [self.wl_paste, "--no-newline"],
                     capture_output=True,
                     text=True,
-                    timeout=2.0,
-                    check=False,
                 )
-                return val.stdout if val.returncode == 0 else None
+                return val.stdout if val is not None and val.returncode == 0 else None
 
         if self.qdbus:
-            proc = subprocess.run(
+            proc = self._run(
                 [self.qdbus, "org.kde.klipper", "/klipper", "getClipboardContents"],
                 capture_output=True,
                 text=True,
                 env=_dbus_env(),
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 text = proc.stdout.removesuffix("\n")
                 return text if text != "" else None
 
-        if self.xclip and os.environ.get("DISPLAY"):
-            proc = subprocess.run(
+        if self.xclip and env.get("DISPLAY"):
+            proc = self._run(
                 [self.xclip, "-selection", "clipboard", "-o"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
-                check=False,
             )
-            return proc.stdout if proc.returncode == 0 and proc.stdout != "" else None
+            return proc.stdout if proc is not None and proc.returncode == 0 and proc.stdout != "" else None
 
-        if self.xsel and os.environ.get("DISPLAY"):
-            proc = subprocess.run(
+        if self.xsel and env.get("DISPLAY"):
+            proc = self._run(
                 [self.xsel, "--clipboard", "--output"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
-                check=False,
             )
-            return proc.stdout if proc.returncode == 0 and proc.stdout != "" else None
+            return proc.stdout if proc is not None and proc.returncode == 0 and proc.stdout != "" else None
 
         return None
 
     def set_text(self, text: str) -> bool:
-        if self.wl_copy and os.environ.get("WAYLAND_DISPLAY"):
-            proc = subprocess.run(
+        env = self._env()
+        if self.wl_copy and env.get("WAYLAND_DISPLAY"):
+            proc = self._run(
                 [self.wl_copy, "--"],
                 input=text,
                 text=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
 
         # Use dbus-send with explicit `string:` prefix so transcripts starting with '-' are never parsed as flags
         if self.dbus_send:
-            proc = subprocess.run(
+            proc = self._run(
                 [
                     self.dbus_send,
                     "--session",
@@ -1024,48 +1069,40 @@ class ClipboardBackend:
                 env=_dbus_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
 
         if self.qdbus:
-            proc = subprocess.run(
+            proc = self._run(
                 [self.qdbus, "org.kde.klipper", "/klipper", "setClipboardContents", text],
                 env=_dbus_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
 
-        if self.xclip and os.environ.get("DISPLAY"):
-            proc = subprocess.run(
+        if self.xclip and env.get("DISPLAY"):
+            proc = self._run(
                 [self.xclip, "-selection", "clipboard", "-i"],
                 input=text,
                 text=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
 
-        if self.xsel and os.environ.get("DISPLAY"):
-            proc = subprocess.run(
+        if self.xsel and env.get("DISPLAY"):
+            proc = self._run(
                 [self.xsel, "--clipboard", "--input"],
                 input=text,
                 text=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
             )
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 return True
 
         return False
@@ -1190,6 +1227,11 @@ def merge_audio_segments(
     sample_rate: int = SAMPLE_RATE,
 ) -> CapturedSegment | None:
     """Merge two adjacent speech segments when separated by a short pause and within the duration cap."""
+    # Never merge across utterance generations (a cancel bumps the generation; merging there
+    # would adopt the newer generation and resurrect its segment). Generation 0 means unset
+    # (raw-array segments), which is compatible with any generation.
+    if prev.utterance_gen and nxt.utterance_gen and prev.utterance_gen != nxt.utterance_gen:
+        return None
     if nxt.gap_sec is None or nxt.gap_sec > max_gap_sec:
         return None
     silence_sec = min(max(0.0, nxt.gap_sec), 0.35)
@@ -1205,7 +1247,7 @@ def merge_audio_segments(
         samples=merged,
         gap_sec=prev.gap_sec,
         start_sample=prev.start_sample,
-        utterance_gen=nxt.utterance_gen or prev.utterance_gen,
+        utterance_gen=prev.utterance_gen or nxt.utterance_gen,
     )
 
 
@@ -1316,6 +1358,8 @@ def format_preview_text(raw: str, converter=None, max_chars: int = 90) -> str:
         text = text.lower()
     text = convert_chinese(text, converter)
     if max_chars > 0 and len(text) > max_chars:
+        if max_chars <= 1:
+            return "…"
         return "…" + text[-(max_chars - 1) :]
     return text
 
@@ -1376,6 +1420,7 @@ class HudOverlay:
         raw = json.dumps(obj, ensure_ascii=False)
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(raw, encoding="utf-8")
+        os.chmod(tmp, 0o600)
         os.replace(tmp, self.state_path)
         return raw
 
@@ -1391,6 +1436,11 @@ class HudOverlay:
         elif "DECKVOX_ACTION:" in line:
             action = line.split("DECKVOX_ACTION:", 1)[1].strip()
         if not action:
+            return False
+        # Defense in depth: the HUD may only ever request these two actions
+        # (a compromised/spoofed HUD child must not reach "quit"/"toggle"/...).
+        if action not in ("clear_last", "paste_last"):
+            logger.warning("Ignoring disallowed HUD action: %r", action)
             return False
         if self.on_action is not None:
             try:
@@ -1771,7 +1821,15 @@ class StreamingPreviewer:
         if not self.enabled:
             return
         t0 = time.perf_counter()
-        self.recognizer = self._load_recognizer()
+        try:
+            self.recognizer = self._load_recognizer()
+        except Exception as exc:
+            # Corrupt/incompatible model files must not crash daemon startup (which would
+            # orphan the already-spawned HUD); disable live preview and continue without it.
+            logger.warning("Streaming preview model failed to load (%s); live preview disabled", exc)
+            self.recognizer = None
+            self.enabled = False
+            return
         if self.recognizer is None:
             logger.info("No streaming preview model found in %s; Stage-1 live preview disabled", self.model_dir)
             self.enabled = False
@@ -1831,7 +1889,12 @@ class StreamingPreviewer:
 
     def _loop(self) -> None:
         assert self.recognizer is not None
-        stream = self.recognizer.create_stream()
+        try:
+            stream = self.recognizer.create_stream()
+        except Exception as exc:
+            logger.warning("Streaming previewer stream creation failed (%s); live preview disabled", exc)
+            self._disable_after_error()
+            return
         stream_gen = -1
         frames_since_decode = 0
         while not self.stop_event.is_set():
@@ -1842,34 +1905,49 @@ class StreamingPreviewer:
             if item is None:
                 break
             gen, payload = item
-            if isinstance(payload, str) and payload == "RESET":
-                stream = self.recognizer.create_stream()
-                stream_gen = gen
-                frames_since_decode = 0
-                continue
-            if not self._is_current(gen):
-                continue
-            if stream_gen != gen:
-                stream = self.recognizer.create_stream()
-                stream_gen = gen
-                frames_since_decode = 0
-            if isinstance(payload, np.ndarray):
-                stream.accept_waveform(SAMPLE_RATE, payload)
-                frames_since_decode += 1
-                if frames_since_decode >= 3 or self.queue.empty():
+            try:
+                if isinstance(payload, str) and payload == "RESET":
+                    stream = self.recognizer.create_stream()
+                    stream_gen = gen
                     frames_since_decode = 0
-                    while self.recognizer.is_ready(stream):
+                    continue
+                if not self._is_current(gen):
+                    continue
+                if stream_gen != gen:
+                    stream = self.recognizer.create_stream()
+                    stream_gen = gen
+                    frames_since_decode = 0
+                if isinstance(payload, np.ndarray):
+                    stream.accept_waveform(SAMPLE_RATE, payload)
+                    frames_since_decode += 1
+                    if frames_since_decode >= 3 or self.queue.empty():
+                        frames_since_decode = 0
+                        while self.recognizer.is_ready(stream):
+                            if not self._is_current(gen):
+                                break
+                            self.recognizer.decode_stream(stream)
                         if not self._is_current(gen):
-                            break
-                        self.recognizer.decode_stream(stream)
-                    if not self._is_current(gen):
-                        continue
-                    preview = format_preview_text(self.recognizer.get_result(stream), self.converter)
-                    if preview:
-                        with self._lock:
-                            if self._active and gen == self._generation and preview != self._last_text:
-                                self._last_text = preview
-                                self.hud.update(visible=True, state="listening", text=preview)
+                            continue
+                        preview = format_preview_text(self.recognizer.get_result(stream), self.converter)
+                        if preview:
+                            with self._lock:
+                                if self._active and gen == self._generation and preview != self._last_text:
+                                    self._last_text = preview
+                                    self.hud.update(visible=True, state="listening", text=preview)
+            except Exception as exc:
+                # A recognizer failure must not silently kill this thread while `enabled`
+                # stays True (that freezes RMS HUD feedback); disable preview so the
+                # daemon falls back to RMS-based HUD updates.
+                logger.warning("Streaming previewer failed (%s); live preview disabled", exc)
+                self._disable_after_error()
+                break
+
+    def _disable_after_error(self) -> None:
+        with self._lock:
+            self._active = False
+            self._generation += 1
+            self._last_text = ""
+        self.enabled = False
 
     def close(self) -> None:
         self.set_active(False)
@@ -2125,7 +2203,7 @@ class ContinuousDictationDaemon:
 
         self._drain_vad_segments()
 
-        if self._pending_segments == 0 and not speech_now and not self.previewer.enabled:
+        if self._pending_segments == 0 and not speech_now:
             dead_frames_thresh = int(round((DEAD_MIC_WARN_SEC * SAMPLE_RATE) / WINDOW_SIZE)) if DEAD_MIC_WARN_SEC > 0 else 0
             if (
                 dead_frames_thresh > 0
@@ -2338,6 +2416,7 @@ class ContinuousDictationDaemon:
                 self._last_speech_ts = time.monotonic()
                 self._last_vad_end_sample = None
                 self._session_last_text = ""
+                self._pending_segments = 0
                 self._zero_audio_frames = 0
                 self._dead_mic_warned = False
                 self._last_rms_level = -1
@@ -2371,23 +2450,48 @@ class ContinuousDictationDaemon:
                 and not self._mic_ready_event.is_set()
             ):
                 self.hud.update(visible=True, state="loading", text="", hint="Waking microphone...", can_clear=False)
-                # Interruptible 50 ms polling so a quick button release or R4 cancel never stalls cmd_queue
+                # Interruptible 50 ms polling. Only a queued stop/cancel/toggle aborts the
+                # start — and then it ROLLS BACK (active=False, previewer off, HUD hidden);
+                # returning with active=True left dictation live but silent-looking (no chime,
+                # no "listening" HUD). Unrelated queued commands (preload, cli_cmd, ...) are
+                # put back and processed right after the start completes normally.
                 deadline = time.monotonic() + 1.5
                 stop_ev = getattr(self, "stop_event", None)
                 cancel_wake = getattr(self, "_cancel_wake_event", None)
                 cmd_q = getattr(self, "cmd_queue", None)
-                aborted = False
+                queue_checked = False
+                rollback = False
                 while time.monotonic() < deadline:
                     if self._mic_ready_event.wait(timeout=0.04):
                         break
-                    if (
-                        (stop_ev is not None and stop_ev.is_set())
-                        or (cancel_wake is not None and cancel_wake.is_set())
-                        or (cmd_q is not None and not cmd_q.empty())
+                    if (stop_ev is not None and stop_ev.is_set()) or (
+                        cancel_wake is not None and cancel_wake.is_set()
                     ):
-                        aborted = True
+                        rollback = False
                         break
-                if aborted:
+                    if cmd_q is not None and not queue_checked:
+                        try:
+                            pending_cmd = cmd_q.get_nowait()
+                        except Exception:
+                            pending_cmd = None
+                        if pending_cmd is not None:
+                            cmd_q.put(pending_cmd)
+                            queue_checked = True
+                            if pending_cmd in ("stop", "cancel", "toggle"):
+                                rollback = True
+                                break
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                if rollback:
+                    with self.state_lock:
+                        self.active = False
+                        self._in_speech = False
+                        self._speech_preroll.clear()
+                        self.previewer.set_active(False)
+                    flush_ev = getattr(self, "_segment_flush_event", None)
+                    if flush_ev is not None:
+                        flush_ev.set()
+                    self.hud.update(visible=False, state="idle", text="", hint="")
                     return
                 if not self._mic_ready_event.is_set():
                     logger.warning("Timed out waiting for PipeWire mic stream to deliver first audio frame")
@@ -2505,13 +2609,20 @@ class ContinuousDictationDaemon:
             self.start_dictation()
 
     def _delete_pasted_chars(self, pasted_len: int, in_terminal: bool) -> bool:
-        """Delete `pasted_len` characters safely, NEVER emitting Ctrl+Z (SIGTSTP) into terminals."""
+        """Delete `pasted_len` characters with backspaces, in batches until fully consumed.
+
+        NEVER emits Ctrl+Z: terminal detection can miss a terminal (unknown window class or
+        a failed detection), and Ctrl+Z in a shell suspends the foreground job (SIGTSTP) —
+        the exact failure this exists to prevent. Backspacing is always safe; the
+        `in_terminal` argument is kept for signature compatibility/logging only.
+        """
         if pasted_len <= 0 or not self.kbd.available:
             return False
-        if in_terminal or pasted_len <= 120:
-            self.kbd.send_key("backspace", repeat=min(pasted_len, 1000))
-        else:
-            self.kbd.send_key("z", ctrl=True)
+        remaining = pasted_len
+        while remaining > 0:
+            batch = min(remaining, 1000)
+            self.kbd.send_key("backspace", repeat=batch)
+            remaining -= batch
         return True
 
     def clear_last_segment(self) -> None:
@@ -2652,7 +2763,10 @@ class ContinuousDictationDaemon:
                     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     with self.state_lock:
                         if self.active:
-                            self._feed_active_frame(samples)
+                            try:
+                                self._feed_active_frame(samples)
+                            except Exception:
+                                logger.exception("Error processing mic frame; continuing")
                         else:
                             flush_on_exit = False
                             break
@@ -2716,7 +2830,11 @@ class ContinuousDictationDaemon:
                                     closed_for_idle = True
                                     break
                             continue
-                        chunk = os.read(fd, 4096)
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except OSError as exc:
+                            logger.warning("Mic stream read failed (%s); restarting capture", exc)
+                            break
                         if not chunk:
                             break
                         if not self._mic_ready_event.is_set():
@@ -2728,7 +2846,12 @@ class ContinuousDictationDaemon:
                             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                             with self.state_lock:
                                 if self.active:
-                                    self._feed_active_frame(samples)
+                                    try:
+                                        self._feed_active_frame(samples)
+                                    except Exception:
+                                        # One bad frame (HUD write, VAD, ...) must never kill
+                                        # the reader thread for the rest of the process.
+                                        logger.exception("Error processing mic frame; continuing")
                                 else:
                                     if self.flush_requested:
                                         self.flush_requested = False
@@ -2797,11 +2920,12 @@ class ContinuousDictationDaemon:
             else:
                 self._last_pasted_len = 0
         elif action.kind == "delete_last":
-            in_term = getattr(self, "_last_pasted_in_terminal", False) or self._is_terminal_focused()
+            # Fail-safe: never fall back to a bare Ctrl+Z "undo" in whatever app is focused
+            # (a terminal would suspend its foreground job). With nothing tracked as pasted,
+            # there is nothing safe to delete.
             if self._last_pasted_len > 0:
+                in_term = getattr(self, "_last_pasted_in_terminal", False) or self._is_terminal_focused()
                 self._delete_pasted_chars(self._last_pasted_len, in_term)
-            elif not in_term:
-                self.kbd.send_key("z", ctrl=True)
             self._last_pasted_len = 0
         elif action.kind == "clear_all":
             self.kbd.send_key("a", ctrl=True)
@@ -2855,24 +2979,48 @@ class ContinuousDictationDaemon:
                 can_clear=getattr(self, "_last_pasted_len", 0) > 0,
             )
 
+    def _schedule_clip_restore(self) -> None:
+        """Schedule restoring the pre-paste clipboard snapshot (if any) exactly once."""
+        if not RESTORE_CLIPBOARD:
+            return
+        with self._clip_lock:
+            if self._saved_clip is not None and self._restore_timer is None:
+                timer = threading.Timer(0.35, self._restore_clipboard_later)
+                timer.daemon = True
+                self._restore_timer = timer
+                timer.start()
+
     def _paste_text(
         self,
         text: str,
         *,
         record_history: bool = True,
         leading_backspaces: int = 0,
-    ) -> None:
+    ) -> bool:
+        """Paste via clipboard + uinput. Returns True when the text reached the clipboard.
+
+        Clipboard lifecycle (single exit discipline): every path after a snapshot is taken
+        either schedules the restore timer or explicitly clears the saved snapshot, so the
+        original clipboard is never silently stranded (which made the *next* paste snapshot
+        the previous transcript as if it were the user's own clipboard). History is recorded
+        only after the clipboard write succeeds, and _last_pasted_len describes only a paste
+        that actually happened.
+        """
         is_pure_punct = bool(text) and all(
             unicodedata.category(ch).startswith("P") or ch in "\n\r\t" for ch in text
         )
         out_text = text if is_pure_punct else (text + (" " if _needs_trailing_space(text) else ""))
-        if record_history:
-            self._record_transcript_history(text)
 
-        is_term = self._is_terminal_focused()
+        try:
+            win_class = detect_active_window_class()
+        except Exception:
+            win_class = None
+        is_term = is_terminal_window_class(win_class)
         use_shift = self._resolve_paste_shift(is_term)
 
         with self._clip_lock:
+            self._last_pasted_len = 0
+            self._last_pasted_in_terminal = is_term
             if self._restore_timer is not None:
                 self._restore_timer.cancel()
                 self._restore_timer = None
@@ -2881,33 +3029,36 @@ class ContinuousDictationDaemon:
 
         if not self.clipboard.set_text(out_text):
             logger.warning("No clipboard backend available; transcript: %s", out_text)
-            return
+            # Clipboard was not overwritten; if an earlier paste left a pending restore,
+            # honor it now instead of stranding the previous transcript on the clipboard.
+            self._schedule_clip_restore()
+            return False
+
+        if record_history:
+            self._record_transcript_history(text)
 
         if not self.kbd.available:
             logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
-            return
+            self._schedule_clip_restore()
+            return True
 
-        if leading_backspaces > 0:
-            self.kbd.send_key("backspace", repeat=leading_backspaces)
-            time.sleep(0.015)
-
-        time.sleep(0.03)
         try:
+            if leading_backspaces > 0:
+                self.kbd.send_key("backspace", repeat=leading_backspaces)
+                time.sleep(0.015)
+            time.sleep(0.03)
             self.kbd.send_paste(with_shift=use_shift)
-            with self._clip_lock:
-                self._last_pasted_len = len(out_text)
-                self._last_pasted_in_terminal = is_term
         except Exception as exc:
             logger.warning("uinput paste failed: %s", exc)
-            return
+            self._schedule_clip_restore()
+            return True
 
-        if RESTORE_CLIPBOARD:
-            with self._clip_lock:
-                if self._saved_clip is not None:
-                    timer = threading.Timer(0.35, self._restore_clipboard_later)
-                    timer.daemon = True
-                    self._restore_timer = timer
-                    timer.start()
+        with self._clip_lock:
+            self._last_pasted_len = len(out_text)
+            self._last_pasted_in_terminal = is_term
+            self._last_paste_window_class = (win_class or "").strip()
+        self._schedule_clip_restore()
+        return True
 
     def _coalesce_segments(
         self, first: CapturedSegment
@@ -2965,7 +3116,7 @@ class ContinuousDictationDaemon:
                 return seg, nxt_item, False
             seg = merged
             with self.state_lock:
-                self._pending_segments = max(1, self._pending_segments - 1)
+                self._pending_segments = max(0, self._pending_segments - 1)
         return seg, None, False
 
     def _transcribe_worker(self) -> None:
@@ -2990,11 +3141,15 @@ class ContinuousDictationDaemon:
                 else CapturedSegment(samples=item, utterance_gen=getattr(self, "_utterance_gen", 0))
             )
             if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                with self.state_lock:
+                    self._pending_segments = max(0, self._pending_segments - 1)
                 continue
             seg, deferred_item, saw_sentinel = self._coalesce_segments(seg)
             if saw_sentinel:
                 shutdown_after = True
             if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                with self.state_lock:
+                    self._pending_segments = max(0, self._pending_segments - 1)
                 continue
 
             samples = seg.samples
@@ -3020,6 +3175,8 @@ class ContinuousDictationDaemon:
                 resp.raise_for_status()
                 # Discard result if R4 / cancel_dictation occurred while HTTP request was in flight
                 if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                    with self.state_lock:
+                        self._pending_segments = max(0, self._pending_segments - 1)
                     continue
                 data = resp.json()
                 raw_text = (data.get("text") or "").strip()
@@ -3067,10 +3224,27 @@ class ContinuousDictationDaemon:
                             lowercase_continuation=STITCH_LOWERCASE_CONTINUATION,
                         )
                         if new_prev != prev_chunk:
-                            had_space = _needs_trailing_space(prev_chunk)
-                            leading_bs = (len(prev_chunk) - len(new_prev)) + (1 if had_space else 0)
-                            sep = " " if _needs_trailing_space(new_prev) else ""
-                            paste_payload = f"{sep}{new_next}"
+                            # Blind backspaces at the *current* cursor are only safe while the
+                            # same window is focused as received the previous chunk. If focus
+                            # changed in between, skip stitch-backspacing (still paste the
+                            # continuation as its own text) rather than deleting someone
+                            # else's characters in the wrong window.
+                            try:
+                                cur_win = (detect_active_window_class() or "").strip()
+                            except Exception:
+                                cur_win = ""
+                            prev_win = (getattr(self, "_last_paste_window_class", "") or "").strip()
+                            if prev_win and cur_win and prev_win != cur_win:
+                                logger.warning(
+                                    "Focus changed during stitch (%r -> %r); skipping stitch backspaces",
+                                    prev_win,
+                                    cur_win,
+                                )
+                            else:
+                                had_space = _needs_trailing_space(prev_chunk)
+                                leading_bs = (len(prev_chunk) - len(new_prev)) + (1 if had_space else 0)
+                                sep = " " if _needs_trailing_space(new_prev) else ""
+                                paste_payload = f"{sep}{new_next}"
 
                     self._dump_debug_segment(
                         samples,
@@ -3083,8 +3257,8 @@ class ContinuousDictationDaemon:
                     )
                     logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
                     if leading_bs > 0:
-                        self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs)
-                        self._record_transcript_history(text)
+                        if self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs):
+                            self._record_transcript_history(text)
                     else:
                         self._paste_text(text)
                     self._session_last_text = text
@@ -3345,104 +3519,149 @@ class ContinuousDictationDaemon:
             self.stop_dictation(reason="auto_silence")
 
     def run(self) -> None:
-        self.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        # Single-instance guard: flock held for the process lifetime. Without it, a second
+        # launch would share pid/HUD/history files and split HID packets between readers.
+        lock_fd: int | None = None
+        lock_path = self.runtime_dir / "daemon.lock"
         try:
-            if self.kbd.open():
-                logger.info("Virtual /dev/uinput paste keyboard ready")
-        except Exception as exc:
-            logger.warning("/dev/uinput init failed (%s); clipboard-only mode", exc)
-
-        self.hud.start()
-        self.previewer.start()
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            logger.error("Another Deckvox daemon instance is already running (%s); exiting", exc)
+            if lock_fd is not None:
+                os.close(lock_fd)
+            return
+        self._instance_lock_fd = lock_fd
 
         audio_thread: threading.Thread | None = None
-        if self.warm_mic:
-            audio_thread = threading.Thread(target=self._warm_audio_reader_loop, daemon=True)
-            audio_thread.start()
+        worker: threading.Thread | None = None
+        hid_thread: threading.Thread | None = None
 
-        worker = threading.Thread(target=self._transcribe_worker, daemon=True)
-        worker.start()
-
-        hid_thread = threading.Thread(target=self._hid_watcher_loop, daemon=True)
-        hid_thread.start()
-
-        signal.signal(signal.SIGUSR1, self._handle_signal)
-        signal.signal(signal.SIGUSR2, self._handle_signal)
-        if hasattr(signal, "SIGURG"):
-            signal.signal(signal.SIGURG, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
-        signal.signal(signal.SIGINT, self._handle_signal)
-
-        logger.info(
-            "Ready | trigger=%s (%s, cancel=%s) + SIGUSR1 | warm_mic=%s | server=%s | pid=%s",
-            self.button,
-            self.mode,
-            self.cancel_button,
-            self.warm_mic,
-            self.server_url,
-            self.pid_file,
-        )
+        def _safe_step(label: str, fn) -> None:  # type: ignore[no-untyped-def]
+            try:
+                fn()
+            except Exception:
+                logger.exception("Daemon cleanup step failed: %s", label)
 
         try:
+            self.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            try:
+                if self.kbd.open():
+                    logger.info("Virtual /dev/uinput paste keyboard ready")
+            except Exception as exc:
+                logger.warning("/dev/uinput init failed (%s); clipboard-only mode", exc)
+
+            # Startup stays inside the cleanup try: a failure here (e.g. previewer load)
+            # must not orphan the HUD process or strand the pid file.
+            self.hud.start()
+            self.previewer.start()
+
+            if self.warm_mic:
+                audio_thread = threading.Thread(target=self._warm_audio_reader_loop, daemon=True)
+                audio_thread.start()
+
+            worker = threading.Thread(target=self._transcribe_worker, daemon=True)
+            worker.start()
+
+            hid_thread = threading.Thread(target=self._hid_watcher_loop, daemon=True)
+            hid_thread.start()
+
+            signal.signal(signal.SIGUSR1, self._handle_signal)
+            signal.signal(signal.SIGUSR2, self._handle_signal)
+            if hasattr(signal, "SIGURG"):
+                signal.signal(signal.SIGURG, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
+            signal.signal(signal.SIGINT, self._handle_signal)
+
+            logger.info(
+                "Ready | trigger=%s (%s, cancel=%s) + SIGUSR1 | warm_mic=%s | server=%s | pid=%s",
+                self.button,
+                self.mode,
+                self.cancel_button,
+                self.warm_mic,
+                self.server_url,
+                self.pid_file,
+            )
+
             while not self.stop_event.is_set():
                 try:
                     cmd = self.cmd_queue.get(timeout=0.25)
                 except queue.Empty:
-                    self._check_auto_stop_silence()
+                    try:
+                        self._check_auto_stop_silence()
+                    except Exception:
+                        logger.exception("Auto-stop-silence check failed")
                     continue
-                if cmd == "toggle":
-                    self.toggle_dictation()
-                elif cmd == "start":
-                    self.start_dictation()
-                elif cmd == "stop":
-                    self.stop_dictation()
-                elif cmd == "cancel":
-                    self.cancel_dictation()
-                elif cmd == "preload":
-                    self._trigger_model_warmup(show_ready_toast=True)
-                elif cmd == "clear_last":
-                    self.clear_last_segment()
-                elif cmd == "paste_last":
-                    self.paste_last_transcript()
-                elif cmd == "cli_cmd":
-                    self._dispatch_cli_command_file()
-                elif cmd == "quit":
-                    self.stop_event.set()
+                # Per-command guard: a transient IO failure in one command (stalled
+                # clipboard helper, HUD write, uinput write, ...) must never kill the daemon.
+                try:
+                    if cmd == "toggle":
+                        self.toggle_dictation()
+                    elif cmd == "start":
+                        self.start_dictation()
+                    elif cmd == "stop":
+                        self.stop_dictation()
+                    elif cmd == "cancel":
+                        self.cancel_dictation()
+                    elif cmd == "preload":
+                        self._trigger_model_warmup(show_ready_toast=True)
+                    elif cmd == "clear_last":
+                        self.clear_last_segment()
+                    elif cmd == "paste_last":
+                        self.paste_last_transcript()
+                    elif cmd == "cli_cmd":
+                        self._dispatch_cli_command_file()
+                    elif cmd == "quit":
+                        self.stop_event.set()
+                except Exception:
+                    logger.exception("Daemon command %r failed; continuing", cmd)
+                    try:
+                        self.hud.update(visible=True, state="error", text="Command failed", auto_clear_sec=2.0)
+                    except Exception:
+                        pass
         finally:
             self.stop_event.set()
-            self._mic_wake_event.set()
-            self._cancel_wake_event.set()
-            self.stop_dictation()
+            _safe_step("set mic wake", self._mic_wake_event.set)
+            _safe_step("set cancel wake", self._cancel_wake_event.set)
+            _safe_step("stop_dictation", self.stop_dictation)
 
-            with self._clip_lock:
-                if self._restore_timer is not None:
-                    self._restore_timer.cancel()
-                    self._restore_timer = None
+            def _cancel_restore_timer() -> None:
+                with self._clip_lock:
+                    if self._restore_timer is not None:
+                        self._restore_timer.cancel()
+                        self._restore_timer = None
 
+            _safe_step("cancel restore timer", _cancel_restore_timer)
             if audio_thread is not None:
-                audio_thread.join(timeout=3.0)
-            hid_thread.join(timeout=2.0)
+                _safe_step("join audio thread", lambda: audio_thread.join(timeout=3.0))
+            if hid_thread is not None:
+                _safe_step("join hid thread", lambda: hid_thread.join(timeout=2.0))
 
-            while not self.segment_queue.empty():
+            def _drain_and_sentinel() -> None:
+                while not self.segment_queue.empty():
+                    try:
+                        self.segment_queue.get_nowait()
+                    except queue.Empty:
+                        break
                 try:
-                    self.segment_queue.get_nowait()
-                except queue.Empty:
-                    break
-            try:
-                self.segment_queue.put_nowait(None)
-            except queue.Full:
-                pass
-            worker.join(timeout=3.0)
+                    self.segment_queue.put_nowait(None)
+                except queue.Full:
+                    pass
 
-            self.previewer.close()
-            self.hud.close()
-            self.kbd.close()
-            self.http.close()
-            self._warmup_http.close()
-            self.pid_file.unlink(missing_ok=True)
-            self.cli_cmd_file.unlink(missing_ok=True)
+            _safe_step("drain segment queue", _drain_and_sentinel)
+            if worker is not None:
+                _safe_step("join worker", lambda: worker.join(timeout=3.0))
+
+            _safe_step("previewer.close", self.previewer.close)
+            _safe_step("hud.close", self.hud.close)
+            _safe_step("kbd.close", self.kbd.close)
+            _safe_step("http.close", self.http.close)
+            _safe_step("warmup http.close", self._warmup_http.close)
+            _safe_step("unlink pid file", lambda: self.pid_file.unlink(missing_ok=True))
+            _safe_step("unlink cli command file", lambda: self.cli_cmd_file.unlink(missing_ok=True))
             if self._owns_runtime_dir:
-                shutil.rmtree(self.runtime_dir, ignore_errors=True)
+                _safe_step("remove runtime dir", lambda: shutil.rmtree(self.runtime_dir, ignore_errors=True))
+            _safe_step("release instance lock", lambda: os.close(lock_fd))
 
 
 def test_buttons(seconds: float) -> None:

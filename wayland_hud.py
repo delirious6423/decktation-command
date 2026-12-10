@@ -519,7 +519,7 @@ class WaylandHud:
 
     def __init__(self) -> None:
         disp = os.environ.get("WAYLAND_DISPLAY")
-        rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
         if not disp:
             raise RuntimeError("WAYLAND_DISPLAY is not set")
         sock_path = disp if os.path.isabs(disp) else os.path.join(rt, disp)
@@ -608,28 +608,48 @@ class WaylandHud:
             oid, sz_op = struct.unpack_from("<II", self._rx_buf, 0)
             sz = sz_op >> 16
             op = sz_op & 0xFFFF
-            if sz < 8 or len(self._rx_buf) < sz:
+            if sz < 8:
+                # Corrupt stream: no valid frame boundary exists. Treat as fatal/closed
+                # (rather than wedging forever on unconsumed bytes) so the daemon's
+                # exit-based fallback to the QML HUD engages.
+                self.closed = True
+                self._rx_buf = b""
+                break
+            if len(self._rx_buf) < sz:
                 break
             events.append((oid, op, self._rx_buf[8:sz]))
             self._rx_buf = self._rx_buf[sz:]
         return events
 
     def _dispatch(self, oid: int, op: int, payload: bytes) -> None:
+        # Every payload is length-checked before unpacking: a truncated/malformed
+        # message must never raise struct.error out of the event loop.
         if oid == WL_DISPLAY_ID and op == 0:
+            if len(payload) < 12:
+                return
             err_obj, code, slen = struct.unpack_from("<III", payload, 0)
             msg = payload[12 : 12 + max(0, slen - 1)].decode(errors="ignore")
             raise RuntimeError(f"Wayland protocol error on obj={err_obj} code={code}: {msg}")
         if oid == WL_DISPLAY_ID and op == 1:
+            if len(payload) < 4:
+                return
             deleted_id = struct.unpack_from("<I", payload, 0)[0]
             if deleted_id >= 2 and len(self._free_ids) < 256:
                 self._free_ids.append(deleted_id)
             return
         if oid == self._registry_id and op == 0:
+            if len(payload) < 8:
+                return
             name, slen = struct.unpack_from("<II", payload, 0)
+            ver_off = 8 + ((slen + 3) & ~3)
+            if slen == 0 or ver_off + 4 > len(payload):
+                return
             iface = payload[8 : 8 + max(0, slen - 1)].decode(errors="ignore")
-            ver = struct.unpack_from("<I", payload, 8 + ((slen + 3) & ~3))[0]
+            ver = struct.unpack_from("<I", payload, ver_off)[0]
             self.globals[iface] = (name, ver)
         elif oid == self.layer_surface_id and op == 0:
+            if len(payload) < 12:
+                return
             serial, _w, _h = struct.unpack_from("<III", payload, 0)
             self.send(self.layer_surface_id, 6, struct.pack("<I", serial))
             self.configured = True
@@ -824,7 +844,7 @@ class WaylandHud:
             b.destroy()
         self._pool_bufs.clear()
 
-    def _acquire_buffer(self, w: int, h: int) -> _ShmBuffer:
+    def _acquire_buffer(self, w: int, h: int) -> _ShmBuffer | None:
         if self._pool_bufs and (self._pool_bufs[0].width != w or self._pool_bufs[0].height != h):
             self._clear_buffers()
         for b in self._pool_bufs:
@@ -834,7 +854,9 @@ class WaylandHud:
             b = _ShmBuffer(self, w, h)
             self._pool_bufs.append(b)
             return b
-        return self._pool_bufs[0]
+        # Both pool buffers are still compositor-busy: defer the redraw instead of
+        # redrawing into (and re-attaching) a buffer the compositor has not released.
+        return None
 
     def _redraw(self) -> None:
         if not self.visible:
@@ -867,6 +889,8 @@ class WaylandHud:
             dot_alpha = 1.0
 
         buf = self._acquire_buffer(self.width, self.height)
+        if buf is None:
+            return
         self._clear_btn_rect, self._repaste_btn_rect, pill_box = self.gfx.render(
             buf.mm,
             self.width,
@@ -912,16 +936,26 @@ class WaylandHud:
         self.send(self.surface_id, 2, struct.pack("<iiii", *dmg))
         self.send(self.surface_id, 6)
 
+    @staticmethod
+    def _safe_text(value: object) -> str:
+        """Coerce to str and replace lone surrogates (which crash later UTF-8 encodes)."""
+        text = str(value or "")
+        return text.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+
     def apply_state(self, data: dict[str, object]) -> None:
         was_visible = self.visible
         self.visible = bool(data.get("visible", False))
-        self.state = str(data.get("state") or "idle")
-        self.text = str(data.get("text") or "")
-        self.hint = str(data.get("hint") or "")
+        self.state = self._safe_text(data.get("state") or "idle")
+        self.text = self._safe_text(data.get("text") or "")
+        self.hint = self._safe_text(data.get("hint") or "")
         self.can_clear = bool(data.get("can_clear", False))
         self.can_repaste = bool(data.get("can_repaste", False))
         raw_rms = data.get("rms")
-        self.rms_level = int(raw_rms) if isinstance(raw_rms, (int, float)) and not isinstance(raw_rms, bool) else -1
+        # json.loads accepts NaN/Infinity tokens; int() on those raises — reject non-finite.
+        if isinstance(raw_rms, (int, float)) and not isinstance(raw_rms, bool) and math.isfinite(raw_rms):
+            self.rms_level = int(raw_rms)
+        else:
+            self.rms_level = -1
         pos = str(data.get("position") or "").strip().lower()
         if pos in ("top", "bottom"):
             self.position = pos
@@ -962,6 +996,14 @@ class WaylandHud:
                 except BlockingIOError:
                     continue
                 if not chunk:
+                    # EOF: honor a final unterminated line instead of discarding it.
+                    if in_buf.strip():
+                        try:
+                            parsed = json.loads(in_buf.decode("utf-8", errors="replace"))
+                            if isinstance(parsed, dict):
+                                self.apply_state(parsed)
+                        except Exception:
+                            pass
                     break
                 in_buf += chunk
                 latest: dict[str, object] | None = None
@@ -993,7 +1035,11 @@ class WaylandHud:
 
 
 def main() -> None:
-    hud = WaylandHud()
+    try:
+        hud = WaylandHud()
+    except (RuntimeError, OSError) as exc:
+        print(f"wayland_hud: cannot start ({exc})", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     def _on_signal(_signum: int, _frame: object) -> None:
         hud.closed = True

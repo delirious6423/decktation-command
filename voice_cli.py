@@ -21,6 +21,7 @@ import io
 import json
 import mimetypes
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -36,35 +37,67 @@ __version__ = "0.3.0"
 DEFAULT_URL = os.environ.get("VOICE_SERVER_URL", "http://127.0.0.1:8765")
 
 
+def _auth_headers() -> dict[str, str]:
+    token = os.environ.get("VOICE_API_TOKEN", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def _runtime_dir() -> Path:
     xdg_rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return Path(xdg_rt) / "deckvox"
 
 
+def _pid_looks_like_daemon(pid: int) -> bool:
+    """Verify a pidfile PID still belongs to the Deckvox daemon before signalling it.
+
+    A stale pidfile (daemon SIGKILLed/OOM-killed) must never signal an innocent process
+    that later reused the PID.
+    """
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    parts = [p.decode(errors="ignore") for p in cmdline.split(b"\x00") if p]
+    return any("dictation_daemon" in part or Path(part).name == "deckvox-daemon" for part in parts)
+
+
 def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
     systemctl = shutil.which("systemctl")
     if systemctl:
-        check = subprocess.run(
-            [systemctl, "--user", "is-active", "--quiet", "deckvox-daemon.service"],
-            check=False,
-        )
-        if check.returncode == 0:
-            subprocess.run(
-                [systemctl, "--user", "kill", "--kill-who=main", "-s", sig_name, "deckvox-daemon.service"],
-                check=True,
+        try:
+            check = subprocess.run(
+                [systemctl, "--user", "is-active", "--quiet", "deckvox-daemon.service"],
+                check=False,
             )
-            return True
+        except OSError:
+            check = None
+        if check is not None and check.returncode == 0:
+            try:
+                subprocess.run(
+                    [systemctl, "--user", "kill", "--kill-who=main", "-s", sig_name, "deckvox-daemon.service"],
+                    check=True,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                pass  # fall through to the pidfile path
+            else:
+                return True
 
     rt = _runtime_dir()
     pid_file = rt / "dictation.pid"
     if pid_file.is_file():
-        raw = pid_file.read_text(encoding="utf-8").strip()
-        if raw.isdigit():
-            try:
-                os.kill(int(raw), sig_num)
-                return True
-            except ProcessLookupError:
-                pass
+        try:
+            raw = pid_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        # pid 0 would signal our own process group; absurd values overflow os.kill.
+        if raw.isdigit() and len(raw) <= 10:
+            pid = int(raw)
+            if 2 <= pid <= 4194304 and _pid_looks_like_daemon(pid):
+                try:
+                    os.kill(pid, sig_num)
+                    return True
+                except (ProcessLookupError, PermissionError, OverflowError, OSError):
+                    pass
     return False
 
 
@@ -72,31 +105,41 @@ def _send_daemon_action(action: str) -> bool:
     rt = _runtime_dir()
     rt.mkdir(mode=0o700, parents=True, exist_ok=True)
     cmd_file = rt / "cli_command"
-    tmp_file = cmd_file.with_suffix(".tmp")
-    tmp_file.write_text(f"{action}\n", encoding="utf-8")
-    os.chmod(tmp_file, 0o600)
-    os.replace(tmp_file, cmd_file)
+    # Per-invocation unique temp name: concurrent CLI calls must not race on one shared
+    # .tmp path (one call's os.replace can strand or overwrite another's command).
+    tmp_file = rt / f"cli_command.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp_file.write_text(f"{action}\n", encoding="utf-8")
+        os.chmod(tmp_file, 0o600)
+        os.replace(tmp_file, cmd_file)
+    except OSError:
+        tmp_file.unlink(missing_ok=True)
+        return False
     sig_num = getattr(signal, "SIGURG", signal.SIGUSR1)
-    if _send_daemon_signal("SIGURG", sig_num):
-        return True
-    cmd_file.unlink(missing_ok=True)
-    return False
+    sent = False
+    try:
+        sent = _send_daemon_signal("SIGURG", sig_num)
+    finally:
+        if not sent:
+            # Never leave a stale command file behind on signalling failure.
+            cmd_file.unlink(missing_ok=True)
+    return sent
 
 
 def cmd_health(args: argparse.Namespace) -> None:
-    r = httpx.get(f"{args.url.rstrip('/')}/health", timeout=30.0)
+    r = httpx.get(f"{args.url.rstrip('/')}/health", timeout=30.0, headers=_auth_headers())
     r.raise_for_status()
     print(r.json())
 
 
 def cmd_load(args: argparse.Namespace) -> None:
-    r = httpx.post(f"{args.url.rstrip('/')}/v1/models/load", timeout=120.0)
+    r = httpx.post(f"{args.url.rstrip('/')}/v1/models/load", timeout=120.0, headers=_auth_headers())
     r.raise_for_status()
     print(r.json())
 
 
 def cmd_unload(args: argparse.Namespace) -> None:
-    r = httpx.post(f"{args.url.rstrip('/')}/v1/models/unload", timeout=30.0)
+    r = httpx.post(f"{args.url.rstrip('/')}/v1/models/unload", timeout=30.0, headers=_auth_headers())
     r.raise_for_status()
     print(r.json())
 
@@ -143,7 +186,14 @@ def cmd_history(args: argparse.Namespace) -> None:
     if getattr(args, "json", False):
         print(raw)
         return
-    items = json.loads(raw)
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        print("History file is corrupt (invalid JSON).", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(items, list):
+        print("History file is corrupt (expected a JSON array).", file=sys.stderr)
+        sys.exit(1)
     for idx, entry in enumerate(items, 1):
         if isinstance(entry, dict):
             print(f"{idx:2d}. [{entry.get('ts', '')}] {entry.get('text', '')}")
@@ -153,18 +203,27 @@ def cmd_history(args: argparse.Namespace) -> None:
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
     path = Path(args.audio)
+    if not path.is_file():
+        print(f"Audio file not found: {path}", file=sys.stderr)
+        sys.exit(1)
     mime, _ = mimetypes.guess_type(path.name)
     content_type = mime or "application/octet-stream"
     with path.open("rb") as f:
         r = httpx.post(
             f"{args.url.rstrip('/')}/v1/audio/transcriptions",
             files={"file": (path.name, f, content_type)},
+            headers=_auth_headers(),
             timeout=120.0,
         )
     r.raise_for_status()
     data = r.json()
-    print(f"Transcript: {data['text']}")
-    print(f"Stats: audio={data['audio_seconds']}s | latency={data['latency_ms']}ms | RTF={data['rtf']}")
+    if not isinstance(data, dict):
+        print("Server returned an unexpected transcription response.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Transcript: {data.get('text', '')}")
+    print(
+        f"Stats: audio={data.get('audio_seconds', '?')}s | latency={data.get('latency_ms', '?')}ms | RTF={data.get('rtf', '?')}"
+    )
 
 
 def cmd_ptt(args: argparse.Namespace) -> None:
@@ -188,7 +247,7 @@ def cmd_ptt(args: argparse.Namespace) -> None:
             )
             try:
                 input()
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, EOFError):
                 return
             finally:
                 proc.send_signal(signal.SIGINT)
@@ -196,17 +255,27 @@ def cmd_ptt(args: argparse.Namespace) -> None:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    # SIGKILL delivery is asynchronous: reap before reading the WAV,
+                    # or the upload can race a still-flushing file.
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
 
             with wav_path.open("rb") as f:
                 r = httpx.post(
                     f"{args.url.rstrip('/')}/v1/audio/transcriptions",
                     files={"file": (wav_path.name, f, "audio/wav")},
+                    headers=_auth_headers(),
                     timeout=120.0,
                 )
             r.raise_for_status()
             asr = r.json()
-            text = asr["text"]
-            print(f"[You] ({asr['latency_ms']}ms, RTF {asr['rtf']}): {text}")
+            if not isinstance(asr, dict):
+                print("Server returned an unexpected transcription response.", file=sys.stderr)
+                return
+            text = str(asr.get("text") or "")
+            print(f"[You] ({asr.get('latency_ms', '?')}ms, RTF {asr.get('rtf', '?')}): {text}")
 
             if text and args.chat_url:
                 headers = {}
@@ -222,7 +291,11 @@ def cmd_ptt(args: argparse.Namespace) -> None:
                     timeout=120.0,
                 )
                 chat_resp.raise_for_status()
-                reply = chat_resp.json()["choices"][0]["message"]["content"].strip()
+                try:
+                    reply = chat_resp.json()["choices"][0]["message"]["content"].strip()
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    print("[AI]: <unexpected chat response shape>", file=sys.stderr)
+                    continue
                 print(f"[AI]: {reply}")
         finally:
             wav_path.unlink(missing_ok=True)
@@ -231,27 +304,39 @@ def cmd_ptt(args: argparse.Namespace) -> None:
 
 def cmd_selftest(args: argparse.Namespace) -> None:
     base = args.url.rstrip("/")
-    health_before = httpx.get(f"{base}/health", timeout=30.0)
+    health_before = httpx.get(f"{base}/health", timeout=30.0, headers=_auth_headers())
     health_before.raise_for_status()
     print(f"Health (before): {health_before.json()}")
 
-    load_resp = httpx.post(f"{base}/v1/models/load", timeout=120.0)
+    load_resp = httpx.post(f"{base}/v1/models/load", timeout=120.0, headers=_auth_headers())
     load_resp.raise_for_status()
     print(f"Hot-load       : {load_resp.json()}")
 
     buf = io.BytesIO()
     sf.write(buf, np.zeros(16000, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
-    asr_resp = httpx.post(
-        f"{base}/v1/audio/transcriptions",
-        files={"file": ("silence.wav", buf.getvalue(), "audio/wav")},
-        timeout=120.0,
-    )
-    asr_resp.raise_for_status()
-    print(f"ASR smoke test : {asr_resp.json()}")
-
-    unload_resp = httpx.post(f"{base}/v1/models/unload", timeout=30.0)
-    unload_resp.raise_for_status()
-    print(f"Unload         : {unload_resp.json()}")
+    asr_failed = False
+    try:
+        asr_resp = httpx.post(
+            f"{base}/v1/audio/transcriptions",
+            files={"file": ("silence.wav", buf.getvalue(), "audio/wav")},
+            headers=_auth_headers(),
+            timeout=120.0,
+        )
+        asr_resp.raise_for_status()
+        print(f"ASR smoke test : {asr_resp.json()}")
+    except BaseException:
+        asr_failed = True
+        raise
+    finally:
+        # Always unload what we loaded — a failed ASR step must not strand ~1.2 GB of model RAM.
+        try:
+            unload_resp = httpx.post(f"{base}/v1/models/unload", timeout=30.0, headers=_auth_headers())
+            unload_resp.raise_for_status()
+            print(f"Unload         : {unload_resp.json()}")
+        except Exception as unload_exc:
+            if not asr_failed:
+                raise
+            print(f"Unload attempt failed: {unload_exc}", file=sys.stderr)
 
 
 def main() -> None:
@@ -304,6 +389,12 @@ def main() -> None:
         sys.exit(1)
     except httpx.HTTPStatusError as exc:
         print(f"Server returned HTTP {exc.response.status_code}: {exc.response.text}", file=sys.stderr)
+        sys.exit(1)
+    except httpx.TimeoutException:
+        print(f"Request to voice server at {args.url} timed out.", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as exc:
+        print(f"Server returned an invalid response: {exc}", file=sys.stderr)
         sys.exit(1)
 
 

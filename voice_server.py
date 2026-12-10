@@ -19,28 +19,35 @@ import contextlib
 import ctypes
 import gc
 import io
+import ipaddress
 import logging
+import math
 import os
 import re
 import resource
+import secrets
 import shutil
 import subprocess
-import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import sherpa_onnx
 import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
 
 try:
     import tomllib  # Python 3.11+
 except ImportError:  # pragma: no cover
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib  # Python 3.10 (declared dependency in pyproject)
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 __version__ = "0.3.0"
 
@@ -87,21 +94,43 @@ def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
     val = _CFG.get(toml_key)
     if isinstance(val, bool):
         return val
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off", "")
+    if isinstance(val, int):
+        return bool(val)
     return default
 
 
 def _cfg_float(env_key: str, toml_key: str, default: float) -> float:
-    if env_key in os.environ:
-        return float(os.environ[env_key])
-    val = _CFG.get(toml_key)
-    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+    """Parse a finite float from env or TOML; warn and fall back to default on bad values.
+
+    TOML strings holding numbers ("1.5") are coerced too, so quoted config values are not
+    silently ignored while bad env values crash at import.
+    """
+    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("Invalid numeric value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("Non-finite numeric value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    return value
 
 
 def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
-    if env_key in os.environ:
-        return int(os.environ[env_key])
-    val = _CFG.get(toml_key)
-    return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw) if isinstance(raw, int) else int(float(raw))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Invalid integer value for %s=%r; using default %s", env_key, raw, default)
+        return default
+    return value
 
 
 MODELS_DIR = Path(_cfg_str("VOICE_MODELS_DIR", "models_dir", str(BASE_DIR / "models")))
@@ -112,12 +141,20 @@ IDLE_UNLOAD_SECONDS = max(0.0, _cfg_float("VOICE_IDLE_UNLOAD_SECONDS", "idle_unl
 GAME_AUTO_UNLOAD = _cfg_bool("VOICE_GAME_AUTO_UNLOAD", "game_auto_unload", True)
 GAME_UNLOAD_GRACE_SECONDS = max(0.0, _cfg_float("VOICE_GAME_UNLOAD_GRACE_SECONDS", "game_unload_grace_seconds", 5.0))
 NUM_THREADS = max(1, _cfg_int("VOICE_NUM_THREADS", "num_threads", 4))
-MAX_UPLOAD_BYTES = int(_cfg_float("VOICE_MAX_UPLOAD_MB", "max_upload_mb", 25.0) * 1024 * 1024)
-FFMPEG_TIMEOUT_SEC = _cfg_float("VOICE_FFMPEG_TIMEOUT", "ffmpeg_timeout", 30.0)
+MAX_UPLOAD_BYTES = max(1024 * 1024, int(_cfg_float("VOICE_MAX_UPLOAD_MB", "max_upload_mb", 25.0) * 1024 * 1024))
+FFMPEG_TIMEOUT_SEC = max(1.0, _cfg_float("VOICE_FFMPEG_TIMEOUT", "ffmpeg_timeout", 30.0))
 HOTWORDS = _cfg_str("VOICE_HOTWORDS", "hotwords", "")
 DEFAULT_LANGUAGE = _cfg_str("VOICE_LANGUAGE", "language", "").strip()
+# Decoded-audio bound: a few-MB FLAC/Opus upload can otherwise expand to gigabytes of f32 PCM.
+MAX_AUDIO_SECONDS = max(1.0, _cfg_float("VOICE_MAX_AUDIO_SECONDS", "max_audio_seconds", 1800.0))
+MAX_AUDIO_SAMPLES = int(MAX_AUDIO_SECONDS * 16000)
+HOST_CONFIG = _cfg_str("VOICE_HOST", "host", "127.0.0.1")
+API_TOKEN = _cfg_str("VOICE_API_TOKEN", "api_token", "")
+# Multipart overhead allowance (boundaries, filenames, other fields) on top of the file cap.
+BODY_LIMIT_OVERHEAD_BYTES = 1024 * 1024
+MAX_BODY_BYTES = MAX_UPLOAD_BYTES + BODY_LIMIT_OVERHEAD_BYTES
 
-SUPPORTED_TRANSCRIPTION_FORMATS = {"json", "text"}
+SUPPORTED_TRANSCRIPTION_FORMATS = {"json", "text", "verbose_json"}
 
 _ASR_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>")
 
@@ -127,6 +164,7 @@ def _clean_asr_text(raw: str) -> str:
     text = raw.strip()
     if "<asr_text>" in text:
         text = text.rsplit("<asr_text>", 1)[-1]
+    text = text.replace("</asr_text>", "")
     text = _ASR_SPECIAL_TOKEN_RE.sub("", text)
     return text.strip()
 
@@ -193,6 +231,33 @@ def _current_rss_mb() -> float:
     return _peak_rss_mb()
 
 
+async def _await_thread(func) -> object:
+    """Await a worker thread shielded from cancellation.
+
+    On cancellation the worker keeps running detached; the raised CancelledError carries
+    the worker task as ``_detached_task`` so the lock holder can defer releasing asr_lock
+    (and clearing asr_loading) until the thread actually finishes. Without this, a client
+    disconnect mid-load/decode would let a second request start a concurrent load/decode.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(func))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as exc:
+        exc._detached_task = task  # type: ignore[attr-defined]
+        raise
+
+
+def _release_lock_on_done(task: asyncio.Task | None) -> None:
+    def _release(_done: asyncio.Task) -> None:
+        if asr_lock.locked():
+            asr_lock.release()
+
+    if task is not None:
+        task.add_done_callback(_release)
+    elif asr_lock.locked():
+        asr_lock.release()
+
+
 async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
     """Ensure ASR engine is loaded; caller must hold asr_lock."""
     global asr_engine, asr_loading, asr_last_used, asr_last_load_sec
@@ -205,8 +270,8 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
     asr_loading = True
     try:
         t0 = time.perf_counter()
-        loaded = await asyncio.to_thread(_load_asr)
-        asr_engine = loaded
+        loaded = await _await_thread(_load_asr)
+        asr_engine = loaded  # type: ignore[assignment]
         asr_last_load_sec = round(time.perf_counter() - t0, 3)
         asr_last_used = time.monotonic()
         logger.info(
@@ -216,11 +281,33 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
             NUM_THREADS,
             _current_rss_mb(),
         )
-        return loaded, False
+        return loaded, False  # type: ignore[return-value]
+    except asyncio.CancelledError as exc:
+        task = getattr(exc, "_detached_task", None)
+
+        def _finish(_done: asyncio.Task) -> None:
+            global asr_loading
+            asr_loading = False
+
+        if task is not None:
+            task.add_done_callback(_finish)
+        else:
+            asr_loading = False
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("ASR model load failed")
+        raise HTTPException(status_code=503, detail="ASR model failed to load; see server logs") from exc
     finally:
-        asr_loading = False
+        if asr_loading and asr_engine is not None:
+            asr_loading = False
+        elif asr_engine is None and not any(
+            isinstance(t, asyncio.Task) and not t.done() for t in asyncio.all_tasks()
+        ):
+            asr_loading = False
 
 
 async def _unload_asr_locked(reason: str) -> bool:
@@ -290,14 +377,33 @@ async def _idle_reaper_loop(stop_event: asyncio.Event) -> None:
                         await _unload_asr_locked(f"game:{game}")
 
 
-def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str) -> tuple[np.ndarray, int]:
-    """Read WAV/FLAC directly if 16 kHz mono, otherwise convert cleanly via ffmpeg."""
+def _audio_too_long_detail() -> str:
+    return f"Audio exceeds the maximum decoded duration ({MAX_AUDIO_SECONDS:.0f}s)."
+
+
+def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str = "") -> tuple[np.ndarray, int]:
+    """Read WAV/FLAC directly if 16 kHz mono, otherwise convert cleanly via ffmpeg.
+
+    The client filename is deliberately ignored: audio is fed to ffmpeg over a pipe
+    (``-protocol_whitelist pipe``) so a crafted playlist upload (e.g. an .m3u8 referencing
+    ``file:///…`` segments) cannot make ffmpeg read arbitrary local media files.
+    Decoded duration is capped in both the soundfile and ffmpeg paths so a small
+    compressed upload cannot expand into gigabytes of float32 PCM.
+    """
+    max_bytes = MAX_AUDIO_SAMPLES * 4
     try:
-        samples, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
-        if samples.ndim > 1:
-            samples = samples.mean(axis=1)
-        if sr == 16000:
+        info = sf.info(io.BytesIO(raw_bytes))
+        if info.samplerate and info.frames and info.frames / float(info.samplerate) > MAX_AUDIO_SECONDS:
+            raise HTTPException(status_code=413, detail=_audio_too_long_detail())
+        if info.samplerate == 16000:
+            samples, _sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+            if samples.ndim > 1:
+                samples = samples.mean(axis=1)
+            if len(samples) > MAX_AUDIO_SAMPLES:
+                raise HTTPException(status_code=413, detail=_audio_too_long_detail())
             return np.ascontiguousarray(samples, dtype=np.float32), 16000
+    except HTTPException:
+        raise
     except Exception:
         pass
 
@@ -308,40 +414,45 @@ def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str) -> tuple[np.nda
             detail="Audio requires resampling/decoding, but 'ffmpeg' is not installed on PATH.",
         )
 
-    suffix = Path(filename or "audio.bin").suffix or ".bin"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as src:
-        src.write(raw_bytes)
-        src.flush()
-        try:
-            proc = subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    src.name,
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-f",
-                    "f32le",
-                    "pipe:1",
-                ],
-                capture_output=True,
-                timeout=FFMPEG_TIMEOUT_SEC,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out") from exc
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "pipe",
+                "-t",
+                f"{MAX_AUDIO_SECONDS:.3f}",
+                "-i",
+                "pipe:0",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out") from exc
 
-        if proc.returncode != 0 or not proc.stdout:
-            err = proc.stderr.decode(errors="ignore").strip()
-            raise HTTPException(status_code=400, detail=f"Audio decoding failed via ffmpeg: {err}")
-        samples = np.frombuffer(proc.stdout, dtype=np.float32)
-        return np.ascontiguousarray(samples, dtype=np.float32), 16000
+    if proc.returncode != 0 or not proc.stdout:
+        # Generic client detail: ffmpeg stderr can contain local temp paths/banners.
+        err = (proc.stderr or b"").decode(errors="ignore").strip()
+        if err:
+            logger.warning("ffmpeg decode failed: %s", err[:500])
+        raise HTTPException(status_code=400, detail="Audio decoding failed; unsupported or corrupt audio.")
+    if len(proc.stdout) > max_bytes:
+        raise HTTPException(status_code=413, detail=_audio_too_long_detail())
+    samples = np.frombuffer(proc.stdout, dtype=np.float32)
+    return np.ascontiguousarray(samples, dtype=np.float32), 16000
 
 
 async def _read_bounded_upload(upload: UploadFile) -> bytes:
@@ -375,12 +486,38 @@ async def _read_bounded_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h in ("localhost", "::1", "[::1]"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if not _is_loopback_host(HOST_CONFIG) and not API_TOKEN:
+        raise RuntimeError(
+            f"Refusing to bind non-loopback host {HOST_CONFIG!r} without VOICE_API_TOKEN set; "
+            "the ASR endpoints are unauthenticated by default."
+        )
     stop_event = asyncio.Event()
     if ENABLE_ASR and not LAZY_LOAD:
-        async with asr_lock:
+        await asr_lock.acquire()
+        try:
             await _load_asr_locked()
+        except HTTPException as exc:
+            # Fail soft into lazy mode: /health must keep serving so operators can diagnose,
+            # instead of the process dying on startup with a stray HTTPException.
+            logger.error("Eager ASR load failed (%s); continuing unloaded (lazy) — %s", exc.status_code, exc.detail)
+            asr_lock.release()
+        except asyncio.CancelledError as exc:
+            _release_lock_on_done(getattr(exc, "_detached_task", None))
+            raise
+        else:
+            asr_lock.release()
     else:
         logger.info(
             "Ready in low-RAM lazy mode | asr=%s | idle_unload=%.0fs | threads=%d | rss=%.1f MB",
@@ -402,7 +539,115 @@ async def lifespan(_app: FastAPI):
             await _unload_asr_locked("shutdown")
 
 
+def _openai_error(status_code: int, message: str) -> JSONResponse:
+    types = {
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        429: "rate_limit_error",
+    }
+    err_type = types.get(status_code, "api_error" if status_code >= 500 else "invalid_request_error")
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"message": str(message), "type": err_type, "code": status_code}},
+    )
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class _GuardMiddleware:
+    """Pure-ASGI guard running before routing/form parsing:
+
+    - rejects request bodies larger than MAX_BODY_BYTES (Content-Length pre-check plus
+      streamed byte counting) so Starlette never spools an unbounded multipart upload
+      to disk before the handler's own limit can fire;
+    - validates the Host header (loopback / configured host / ASGI test hosts only) and
+      rejects browser cross-origin POSTs (foreign Origin) — simple cross-origin form
+      POSTs to a loopback server otherwise execute load/unload/transcribe silently;
+    - when VOICE_API_TOKEN is set, requires it as a Bearer token on all but /health.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        path = scope.get("path", "")
+
+        host = headers.get("host", "")
+        hostname = urlparse(f"//{host}").hostname or ""
+        allowed_hosts = {"testserver", "test"}
+        if _is_loopback_host(HOST_CONFIG):
+            pass  # loopback hostnames allowed below
+        else:
+            allowed_hosts.add(HOST_CONFIG.lower())
+        if hostname and not (_is_loopback_host(hostname) or hostname.lower() in allowed_hosts):
+            resp = _openai_error(403, f"Host {hostname!r} is not allowed")
+            await resp(scope, receive, send)
+            return
+
+        origin = headers.get("origin", "")
+        if origin:
+            origin_host = urlparse(origin).hostname or ""
+            if not (_is_loopback_host(origin_host) or origin_host.lower() in allowed_hosts):
+                resp = _openai_error(403, "Cross-origin requests are not allowed")
+                await resp(scope, receive, send)
+                return
+
+        if API_TOKEN and path != "/health":
+            auth = headers.get("authorization", "")
+            provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not provided or not secrets.compare_digest(provided, API_TOKEN):
+                resp = _openai_error(401, "Missing or invalid API token")
+                await resp(scope, receive, send)
+                return
+
+        content_length = headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > MAX_BODY_BYTES:
+            resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+            await resp(scope, receive, send)
+            return
+
+        seen = 0
+
+        async def counting_receive():
+            nonlocal seen
+            message = await receive()
+            if message.get("type") == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > MAX_BODY_BYTES:
+                    raise _BodyTooLarge()
+            return message
+
+        try:
+            await self.app(scope, counting_receive, send)
+        except _BodyTooLarge:
+            resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+            await resp(scope, receive, send)
+
+
 app = FastAPI(title="Deckvox Local ASR Server", version=__version__, lifespan=lifespan)
+app.add_middleware(_GuardMiddleware)
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    return _openai_error(exc.status_code, str(exc.detail))
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    return _openai_error(422, f"Request validation failed: {exc.errors()}")
+
+
+@app.exception_handler(404)
+async def _not_found_handler(_request: Request, _exc: HTTPException) -> JSONResponse:
+    return _openai_error(404, "Not found")
 
 
 @app.get("/health")
@@ -427,11 +672,27 @@ async def health():
     }
 
 
+@app.get("/v1/models")
+async def list_models():
+    return {
+        "object": "list",
+        "data": [{"id": ASR_DIR.name, "object": "model", "created": 0, "owned_by": "deckvox"}],
+    }
+
+
 @app.post("/v1/models/load")
 async def load_models():
     """Hot-load the ASR model into RAM (or refresh its idle timer if already loaded)."""
-    async with asr_lock:
+    await asr_lock.acquire()
+    try:
         _, already_loaded = await _load_asr_locked()
+    except asyncio.CancelledError as exc:
+        _release_lock_on_done(getattr(exc, "_detached_task", None))
+        raise
+    except BaseException:
+        asr_lock.release()
+        raise
+    asr_lock.release()
     return {
         "status": "ready",
         "loaded": True,
@@ -473,12 +734,31 @@ async def _transcribe_samples(
     if samples.size == 0:
         if response_format == "text":
             return Response(content="", media_type="text/plain")
+        if response_format == "verbose_json":
+            return {
+                "task": "transcribe",
+                "language": (language or DEFAULT_LANGUAGE).strip() or "en",
+                "duration": 0.0,
+                "text": "",
+                "words": [],
+                "segments": [],
+            }
         return {"text": "", "model": model_name, "audio_seconds": 0.0, "latency_ms": 0.0, "rtf": 0.0}
+
+    if len(samples) > MAX_AUDIO_SAMPLES * (sr // 16000 if sr >= 16000 else 1):
+        raise HTTPException(status_code=413, detail=_audio_too_long_detail())
+    # Non-finite / out-of-range samples (e.g. crafted float WAV) must not reach the engine unchecked.
+    if not np.isfinite(samples).all():
+        samples = np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0)
+    if samples.size and float(np.max(np.abs(samples))) > 1.0:
+        samples = np.clip(samples, -1.0, 1.0)
 
     audio_dur = len(samples) / float(sr) if sr else 0.0
     eff_language = (language or DEFAULT_LANGUAGE).strip()
 
-    async with asr_lock:
+    await asr_lock.acquire()
+    lock_deferred = False
+    try:
         engine, _ = await _load_asr_locked()
 
         def _run_asr() -> str:
@@ -493,14 +773,44 @@ async def _transcribe_samples(
 
         t0 = time.perf_counter()
         try:
-            text = await asyncio.to_thread(_run_asr)
+            text = await _await_thread(_run_asr)
+        except asyncio.CancelledError as exc:
+            asr_last_used = time.monotonic()
+            lock_deferred = True
+            _release_lock_on_done(getattr(exc, "_detached_task", None))
+            raise
+        except Exception as exc:
+            asr_last_used = time.monotonic()
+            logger.exception("ASR decode failed")
+            raise HTTPException(status_code=503, detail="ASR engine failed to decode audio; see server logs") from exc
         finally:
             asr_last_used = time.monotonic()
         elapsed = time.perf_counter() - t0
+    except asyncio.CancelledError as exc:
+        # Cancellation during _load_asr_locked (inner decode already deferred its own release):
+        # defer the lock release to the detached load task so serialization is preserved.
+        if not lock_deferred:
+            _release_lock_on_done(getattr(exc, "_detached_task", None))
+        raise
+    except BaseException:
+        if asr_lock.locked():
+            asr_lock.release()
+        raise
+    else:
+        asr_lock.release()
 
     rtf = round(elapsed / audio_dur, 3) if audio_dur > 0 else 0.0
     if response_format == "text":
         return Response(content=text, media_type="text/plain")
+    if response_format == "verbose_json":
+        return {
+            "task": "transcribe",
+            "language": eff_language or "en",
+            "duration": round(audio_dur, 3),
+            "text": text,
+            "words": [],
+            "segments": [],
+        }
     return {
         "text": text,
         "model": model_name,
@@ -519,6 +829,12 @@ async def transcribe(
 ):
     if not ENABLE_ASR:
         raise HTTPException(status_code=503, detail="ASR engine is disabled")
+    # Validate format before touching the upload so invalid-format requests fail fast (no wasted decode).
+    if response_format not in SUPPORTED_TRANSCRIPTION_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format {response_format!r}; supported: {sorted(SUPPORTED_TRANSCRIPTION_FORMATS)}",
+        )
     raw = await _read_bounded_upload(file)
     if not raw:
         raise HTTPException(status_code=400, detail="Empty audio upload")
@@ -528,21 +844,31 @@ async def transcribe(
 
 
 @app.post("/v1/audio/transcriptions/pcm16")
-async def transcribe_pcm16(request: Request, language: str = ""):
+async def transcribe_pcm16(request: Request, language: str = "", response_format: str = "json"):
     """Low-overhead raw 16 kHz mono s16le PCM endpoint for continuous local dictation."""
     if not ENABLE_ASR:
         raise HTTPException(status_code=503, detail="ASR engine is disabled")
+    if response_format not in SUPPORTED_TRANSCRIPTION_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format {response_format!r}; supported: {sorted(SUPPORTED_TRANSCRIPTION_FORMATS)}",
+        )
     raw = await _read_bounded_body(request)
     if len(raw) < 2:
         raise HTTPException(status_code=400, detail="Empty PCM payload")
 
     usable = raw[: len(raw) - (len(raw) % 2)]
     samples = np.frombuffer(usable, dtype="<i2").astype(np.float32) / 32768.0
-    return await _transcribe_samples(samples, 16000, ASR_DIR.name, "json", language=language)
+    return await _transcribe_samples(samples, 16000, ASR_DIR.name, response_format, language=language)
 
 
 def main() -> None:
-    host = _cfg_str("VOICE_HOST", "host", "127.0.0.1")
+    host = HOST_CONFIG
+    if not _is_loopback_host(host) and not API_TOKEN:
+        raise SystemExit(
+            f"Refusing to bind non-loopback host {host!r} without VOICE_API_TOKEN set; "
+            "the ASR endpoints are unauthenticated by default."
+        )
     port = _cfg_int("VOICE_PORT", "port", 8765)
     uvicorn.run("voice_server:app", host=host, port=port)
 
