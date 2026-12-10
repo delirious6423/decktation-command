@@ -235,7 +235,12 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
         sys.exit(1)
     mime, _ = mimetypes.guess_type(path.name)
     content_type = mime or "application/octet-stream"
-    with path.open("rb") as f:
+    try:
+        file_obj = path.open("rb")
+    except OSError as exc:
+        print(f"Cannot read audio file {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    with file_obj as f:
         r = httpx.post(
             f"{args.url.rstrip('/')}/v1/audio/transcriptions",
             files={"file": (path.name, f, content_type)},
@@ -308,22 +313,26 @@ def cmd_ptt(args: argparse.Namespace) -> None:
                 headers = {}
                 if args.api_key:
                     headers["Authorization"] = f"Bearer {args.api_key}"
-                chat_resp = httpx.post(
-                    args.chat_url,
-                    headers=headers,
-                    json={
-                        "model": args.chat_model,
-                        "messages": [{"role": "user", "content": text}],
-                    },
-                    timeout=120.0,
-                )
-                chat_resp.raise_for_status()
                 try:
-                    reply = chat_resp.json()["choices"][0]["message"]["content"].strip()
-                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-                    print("[AI]: <unexpected chat response shape>", file=sys.stderr)
-                    continue
-                print(f"[AI]: {reply}")
+                    chat_resp = httpx.post(
+                        args.chat_url,
+                        headers=headers,
+                        json={
+                            "model": args.chat_model,
+                            "messages": [{"role": "user", "content": text}],
+                        },
+                        timeout=120.0,
+                    )
+                    chat_resp.raise_for_status()
+                except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                    print(f"Chat request to {args.chat_url} failed: {exc}", file=sys.stderr)
+                else:
+                    try:
+                        reply = chat_resp.json()["choices"][0]["message"]["content"].strip()
+                    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                        print("[AI]: <unexpected chat response shape>", file=sys.stderr)
+                    else:
+                        print(f"[AI]: {reply}")
         finally:
             wav_path.unlink(missing_ok=True)
         print("\nPress ENTER to record again (Ctrl+C to quit)...")

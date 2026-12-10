@@ -89,9 +89,10 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("deckvox.dictation")
 
 BASE_DIR = Path(__file__).resolve().parent
+_XDG_CONFIG_HOME = (os.environ.get("XDG_CONFIG_HOME") or "").strip() or str(Path.home() / ".config")
 CONFIG_FILE = Path(
-    os.environ.get("DECKVOX_CONFIG")
-    or str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml")
+    (os.environ.get("DECKVOX_CONFIG") or "").strip()
+    or str(Path(_XDG_CONFIG_HOME) / "deckvox" / "config.toml")
 )
 
 
@@ -184,7 +185,7 @@ def _models_dir_cfg() -> Path:
     for section in (_CFG, _SERVER_CFG):
         val = section.get("models_dir")
         if isinstance(val, str) and val.strip():
-            return Path(val)
+            return Path(val.strip())
     return BASE_DIR / "models"
 
 
@@ -365,12 +366,15 @@ BUS_VIRTUAL = 0x06
 
 def _get_runtime_dir() -> tuple[Path, bool]:
     """Return a user-private (0700) runtime directory, avoiding predictable /tmp paths."""
-    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    xdg_rt = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
     if xdg_rt and os.path.isdir(xdg_rt):
-        rt = Path(xdg_rt) / "deckvox"
-        rt.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(rt, 0o700)
-        return rt, False
+        try:
+            rt = Path(xdg_rt) / "deckvox"
+            rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(rt, 0o700)
+            return rt, False
+        except OSError:
+            pass  # fall through to the standard/fallback runtime dirs below
     # Prefer the standard per-user runtime dir (matching voice_cli/dictate-toggle.sh
     # fallbacks) so a manually launched daemon stays reachable by the CLI helpers.
     user_rt = Path(f"/run/user/{os.getuid()}")
@@ -850,7 +854,7 @@ class UInputPasteKeyboard:
 def _detect_display_env() -> dict[str, str]:
     """Discover active WAYLAND_DISPLAY / DISPLAY dynamically (survives early boot before Plasma exports env)."""
     found: dict[str, str] = {}
-    xdg_rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    xdg_rt = (os.environ.get("XDG_RUNTIME_DIR") or "").strip() or f"/run/user/{os.getuid()}"
 
     wl = os.environ.get("WAYLAND_DISPLAY", "").strip()
     if wl:
@@ -878,7 +882,7 @@ def _detect_display_env() -> dict[str, str]:
                 found["DISPLAY"] = f":{suffix}"
                 break
 
-    if xdg_rt and "XDG_RUNTIME_DIR" not in os.environ and os.path.isdir(xdg_rt):
+    if xdg_rt and not (os.environ.get("XDG_RUNTIME_DIR") or "").strip() and os.path.isdir(xdg_rt):
         found["XDG_RUNTIME_DIR"] = xdg_rt
     return found
 
@@ -894,8 +898,9 @@ def _server_auth_headers() -> dict[str, str]:
 def _dbus_env() -> dict[str, str]:
     env = os.environ.copy()
     for key, value in _detect_display_env().items():
-        env.setdefault(key, value)
-    if "DBUS_SESSION_BUS_ADDRESS" not in env:
+        if not (env.get(key) or "").strip():
+            env[key] = value
+    if not (env.get("DBUS_SESSION_BUS_ADDRESS") or "").strip():
         xdg_rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
         bus = os.path.join(xdg_rt, "bus")
         if os.path.exists(bus):
@@ -1747,8 +1752,8 @@ class HudOverlay:
                     self._idle_close_timer = None
             raw_json: str | None = None
             if payload != self._last_payload:
-                self._last_payload = payload
                 raw_json = self._write_state_json_locked(payload)
+                self._last_payload = payload
             if visible and self._can_spawn and self.proc is None:
                 self._spawn_proc_locked()
             elif raw_json is not None:
@@ -1774,8 +1779,8 @@ class HudOverlay:
             self._hide_timer = None
             payload = (False, "idle", "", "", False, False, -1)
             if payload != self._last_payload:
-                self._last_payload = payload
                 raw_json = self._write_state_json_locked(payload)
+                self._last_payload = payload
                 self._push_stdin_locked(raw_json)
             if self._can_spawn and self.idle_close_sec > 0 and self.proc is not None:
                 self._idle_gen += 1
@@ -1984,7 +1989,10 @@ class StreamingPreviewer:
                             with self._lock:
                                 if self._active and gen == self._generation and preview != self._last_text:
                                     self._last_text = preview
-                                    self.hud.update(visible=True, state="listening", text=preview)
+                                    try:
+                                        self.hud.update(visible=True, state="listening", text=preview)
+                                    except Exception:
+                                        logger.warning("Preview HUD update failed; continuing preview", exc_info=True)
             except Exception as exc:
                 # A recognizer failure must not silently kill this thread while `enabled`
                 # stays True (that freezes RMS HUD feedback); disable preview so the
@@ -2120,6 +2128,7 @@ class ContinuousDictationDaemon:
         self.http = httpx.Client(timeout=60.0)
         self._warmup_http = httpx.Client(timeout=60.0)
         self._restore_timer: threading.Timer | None = None
+        self._restore_in_progress: bool = False
         self._saved_clip: ClipboardSnapshot | str | None = None
         self._clip_lock = threading.Lock()
         self._last_pasted_len: int = 0
@@ -2994,10 +3003,20 @@ class ContinuousDictationDaemon:
     def _restore_clipboard_later(self) -> None:
         with self._clip_lock:
             saved = self._saved_clip
-            self._saved_clip = None
-            self._restore_timer = None
-        if saved is not None:
+            timer = self._restore_timer
+            if saved is None:
+                self._restore_timer = None
+                return
+            self._restore_in_progress = True
+        try:
             self.clipboard.restore(saved)
+        finally:
+            with self._clip_lock:
+                self._restore_in_progress = False
+                if self._saved_clip is saved:
+                    self._saved_clip = None
+                if self._restore_timer is timer:
+                    self._restore_timer = None
 
     def _run_single_voice_action(self, action: voice_commands.VoiceAction) -> bool:
         """Execute one VoiceAction. Returns True if dictation stop/cancel was requested."""
@@ -3125,6 +3144,12 @@ class ContinuousDictationDaemon:
             win_class = None
         is_term = is_terminal_window_class(win_class)
         use_shift = self._resolve_paste_shift(is_term)
+
+        # If a previous restore is mid-flight, wait (bounded) for it to land: snapshotting
+        # now could capture the previous transcript instead of the user's restored content.
+        _restore_deadline = time.monotonic() + 2.0
+        while getattr(self, "_restore_in_progress", False) and time.monotonic() < _restore_deadline:
+            time.sleep(0.01)
 
         with self._clip_lock:
             self._last_pasted_len = 0
@@ -3654,14 +3679,17 @@ class ContinuousDictationDaemon:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
-            if action in ("paste_last", "paste-last", "repaste"):
-                self.paste_last_transcript()
-            elif action == "cancel":
-                self.cancel_dictation()
-            elif action == "clear_last":
-                self.clear_last_segment()
-            elif action in ("toggle", "start", "stop", "preload"):
-                self.cmd_queue.put(action)
+            try:
+                if action in ("paste_last", "paste-last", "repaste"):
+                    self.paste_last_transcript()
+                elif action == "cancel":
+                    self.cancel_dictation()
+                elif action == "clear_last":
+                    self.clear_last_segment()
+                elif action in ("toggle", "start", "stop", "preload"):
+                    self.cmd_queue.put(action)
+            except Exception:
+                logger.exception("CLI command file %s action %r failed; continuing drain", path.name, action)
 
     def _check_auto_stop_silence(self) -> None:
         if self.auto_stop_silence_sec <= 0 or self.mode not in ("toggle", "hybrid"):
