@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1121,12 +1123,12 @@ class TestVoiceCommands(unittest.TestCase):
             self.assertEqual(state["state"], "listening")
             self.assertFalse(state["can_clear"])
 
-            # 4. Long segment (>120 chars) falls back to Ctrl+Z and inactive mode shows command feedback
+            # 4. Long segment (>120 chars) still deletes with backspaces (never Ctrl+Z); inactive mode shows command feedback
             sent_keys.clear()
             daemon.active = False
             daemon._last_pasted_len = 150
             daemon.clear_last_segment()
-            self.assertEqual(sent_keys, [("z", True, 1)])
+            self.assertEqual(sent_keys, [("backspace", False, 150)])
             state2 = json.loads((Path(tmp) / "hud_state.json").read_text(encoding="utf-8"))
             self.assertEqual(state2["state"], "command")
             self.assertFalse(state2["can_clear"])
@@ -1188,7 +1190,8 @@ class TestVoiceCommands(unittest.TestCase):
                 daemon.clear_last_segment()
                 self.assertEqual(sent_keys, [("backspace", False, expected_len)])
 
-            # 2. Focused Firefox auto-selects Ctrl+V and still uses Ctrl+Z undo for >120-char Clear
+            # 2. Focused Firefox auto-selects Ctrl+V and >120-char Clear STILL backspaces
+            #    (fail-safe: terminal detection can miss, and Ctrl+Z would suspend a shell job)
             paste_shifts.clear()
             sent_keys.clear()
             with patch.object(dictation_daemon, "detect_active_window_class", return_value="firefox"), patch.object(
@@ -1198,7 +1201,7 @@ class TestVoiceCommands(unittest.TestCase):
                 self.assertEqual(paste_shifts, [False])
                 self.assertFalse(daemon._last_pasted_in_terminal)
                 daemon.clear_last_segment()
-                self.assertEqual(sent_keys, [("z", True, 1)])
+                self.assertEqual(sent_keys, [("backspace", False, expected_len)])
             daemon.hud.close()
 
         # 3. KDE Plasma 6 Wayland fallback uses KWin Scripting D-Bus + journalctl and always unloads
@@ -1607,6 +1610,423 @@ class TestVoiceCommands(unittest.TestCase):
                 daemon._dispatch_cli_command_file()
                 self.assertEqual(called, ["paste_last", "cancel"])
                 self.assertFalse(daemon.cli_cmd_file.exists())
+
+
+class TestSwarmRound1Regression(unittest.TestCase):
+    """Regression tests for bugs confirmed in swarm review round 1."""
+
+    # --- voice_commands -------------------------------------------------
+    def test_count_caps_uniform_and_huge_digits_do_not_crash(self) -> None:
+        huge = voice_commands.parse_voice_command("backspace " + "9" * 5000)
+        self.assertIsNotNone(huge)
+        self.assertEqual(huge.repeat, 20)
+        self.assertEqual(voice_commands.parse_voice_command("backspace 999").repeat, 20)
+        self.assertEqual(voice_commands.parse_voice_command("delete 999 words").repeat, 20)
+        self.assertEqual(voice_commands.parse_voice_command("move left 999").repeat, 20)
+        self.assertEqual(voice_commands.parse_voice_command("space 999").repeat, 20)
+
+    def test_chain_splitting_keeps_zai_paste_last_and_double_polite(self) -> None:
+        actions = voice_commands.parse_voice_commands("全选、再贴一次")
+        self.assertEqual([a.key for a in actions], ["a", ""])
+        self.assertEqual(actions[-1].kind, "paste_last")
+        self.assertEqual(voice_commands.parse_voice_commands("please please copy")[0].key, "c")
+        self.assertEqual(voice_commands.parse_voice_commands("please can you copy")[0].key, "c")
+
+    def test_spoken_punctuation_boundaries(self) -> None:
+        f = voice_commands.apply_spoken_punctuation
+        self.assertEqual(f("换行符是多少"), "换行符是多少")
+        self.assertEqual(f("逗号键"), "逗号键")
+        self.assertEqual(f("左括号键"), "左括号键")
+        self.assertEqual(f("新段落标题"), "新段落标题")
+        self.assertEqual(f("你好逗号世界"), "你好，世界")
+        self.assertEqual(f("你好。逗号世界"), "你好。，世界")
+        self.assertEqual(f("are you sure question mark。"), "are you sure?")
+        self.assertEqual(f("hashtag trending"), "#trending")
+        self.assertEqual(f("hello open parenthesis world"), "hello(world")
+        self.assertEqual(f("... full stop"), "....")
+
+    # --- voice_server ---------------------------------------------------
+    def test_server_openai_surface_and_guards(self) -> None:
+        import io as _io
+
+        import soundfile as _sf
+
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                transport = httpx.ASGITransport(app=voice_server.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    pcm = b"\x00\x00" * 16000
+                    r = await client.post("/v1/audio/transcriptions/pcm16?response_format=verbose_json", content=pcm)
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.json()["text"], "hi")
+                    self.assertIn("segments", r.json())
+                    r = await client.post("/v1/audio/transcriptions/pcm16?response_format=text", content=pcm)
+                    self.assertEqual((r.status_code, r.text), (200, "hi"))
+                    r = await client.get("/v1/models")
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.json()["data"][0]["id"], voice_server.ASR_DIR.name)
+                    r = await client.get("/nope")
+                    self.assertEqual(r.status_code, 404)
+                    self.assertIn("error", r.json())
+                    r = await client.get("/health", headers={"Host": "evil.example"})
+                    self.assertEqual(r.status_code, 403)
+                    r = await client.post("/v1/models/load", headers={"Origin": "https://evil.example"})
+                    self.assertEqual(r.status_code, 403)
+                    # Invalid format is rejected before any decode attempt.
+                    r = await client.post(
+                        "/v1/audio/transcriptions",
+                        files={"file": ("x.wav", b"not audio", "audio/wav")},
+                        data={"response_format": "srt"},
+                    )
+                    self.assertEqual(r.status_code, 400)
+                    self.assertIn("response_format", r.json()["error"]["message"])
+                    # Absurd client filename cannot crash temp-file creation (pipe decode).
+                    buf = _io.BytesIO()
+                    _sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+                    r = await client.post(
+                        "/v1/audio/transcriptions",
+                        files={"file": ("a." + "x" * 300, buf.getvalue(), "audio/wav")},
+                    )
+                    self.assertEqual(r.status_code, 200)
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_server_decode_duration_cap_and_load_failure_status(self) -> None:
+        import io as _io
+
+        import soundfile as _sf
+
+        buf = _io.BytesIO()
+        _sf.write(buf, np.zeros(32000, dtype=np.float32), 16000, format="FLAC")
+        with patch.object(voice_server, "MAX_AUDIO_SECONDS", 1.0), patch.object(
+            voice_server, "MAX_AUDIO_SAMPLES", 16000
+        ):
+            with self.assertRaises(voice_server.HTTPException) as ctx:
+                voice_server._decode_to_16k_mono_float32(buf.getvalue(), "silence.flac")
+            self.assertEqual(ctx.exception.status_code, 413)
+
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = None
+            try:
+                with patch.object(voice_server, "_load_asr", side_effect=RuntimeError("boom")):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        r = await client.post("/v1/models/load")
+                        self.assertEqual(r.status_code, 503)
+                        self.assertIn("error", r.json())
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    def test_server_body_limit_middleware_rejects_oversized(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                with patch.object(voice_server, "MAX_BODY_BYTES", 1024):
+                    transport = httpx.ASGITransport(app=voice_server.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        r = await client.post(
+                            "/v1/audio/transcriptions",
+                            files={"file": ("a.wav", b"x" * 8192, "audio/wav")},
+                        )
+                        self.assertEqual(r.status_code, 413)
+            finally:
+                voice_server.asr_engine = old_engine
+
+        asyncio.run(scenario())
+
+    # --- dictation_daemon ----------------------------------------------
+    def test_delete_pasted_chars_always_backspaces_in_batches(self) -> None:
+        sent: list[tuple] = []
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.kbd = SimpleNamespace(
+            available=True,
+            send_key=lambda key, **kw: sent.append((key, kw.get("ctrl", False), kw.get("repeat", 1))),
+        )
+        self.assertTrue(daemon._delete_pasted_chars(2000, in_terminal=False))
+        self.assertEqual(sent, [("backspace", False, 1000), ("backspace", False, 1000)])
+
+        # Voice "delete last" with nothing pasted must not fall back to bare Ctrl+Z.
+        daemon._last_pasted_len = 0
+        daemon._last_pasted_in_terminal = False
+        daemon._is_terminal_focused = lambda: False  # type: ignore[method-assign]
+        daemon._session_last_text = ""
+        sent.clear()
+        daemon._run_single_voice_action(voice_commands.VoiceAction("delete_last", "x"))
+        self.assertEqual(sent, [])
+
+    def test_merge_rejects_generation_mismatch_and_preview_edge(self) -> None:
+        s1 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=0.5, utterance_gen=1)
+        s2 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=0.5, utterance_gen=2)
+        self.assertIsNone(dictation_daemon.merge_audio_segments(s1, s2))
+        s1b = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=0.5, utterance_gen=1)
+        merged = dictation_daemon.merge_audio_segments(s1b, s1)
+        self.assertIsNotNone(merged)
+        self.assertEqual(merged.utterance_gen, 1)
+        self.assertEqual(dictation_daemon.format_preview_text("abcdef", max_chars=1), "…")
+
+    def test_clipboard_snapshot_falls_back_to_text_on_oversize_binary(self) -> None:
+        import os
+
+        backend = object.__new__(dictation_daemon.ClipboardBackend)
+        backend.wl_copy = None
+        backend.wl_paste = "/bin/wl-paste"
+        backend.xclip = None
+        backend.xsel = None
+        backend.qdbus = None
+        backend.dbus_send = None
+
+        def fake_run(argv, **_kw):
+            if "--list-types" in argv:
+                return SimpleNamespace(returncode=0, stdout="image/png\ntext/plain\n")
+            if "--type" in argv:
+                return SimpleNamespace(returncode=0, stdout=b"x" * 64)
+            return SimpleNamespace(returncode=0, stdout="fallback text")
+
+        saved = os.environ.get("WAYLAND_DISPLAY")
+        os.environ["WAYLAND_DISPLAY"] = "wayland-1"
+        try:
+            with patch.object(dictation_daemon.subprocess, "run", side_effect=fake_run), patch.object(
+                dictation_daemon, "MAX_BINARY_CLIP_BYTES", 8
+            ):
+                snap = backend.snapshot()
+        finally:
+            if saved is None:
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            else:
+                os.environ["WAYLAND_DISPLAY"] = saved
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.mime, "text/plain")
+        self.assertEqual(snap.data, "fallback text")
+
+    def test_paste_text_failure_restores_and_skips_history(self) -> None:
+        import threading
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon._clip_lock = threading.Lock()
+        daemon._restore_timer = None
+        daemon._saved_clip = None
+        daemon._last_pasted_len = 5
+        daemon._last_pasted_in_terminal = False
+        daemon.transcript_history = dictation_daemon.collections.deque(maxlen=10)
+        daemon.runtime_dir = None
+        daemon.history_file = None
+        daemon.last_transcript_file = None
+        daemon.kbd = SimpleNamespace(available=False, send_paste=lambda **_kw: None)
+        daemon.clipboard = SimpleNamespace(
+            snapshot=lambda: dictation_daemon.ClipboardSnapshot("text/plain", "orig"),
+            set_text=lambda _t: False,
+            restore=lambda _s: True,
+        )
+        with patch.object(dictation_daemon, "detect_active_window_class", return_value="firefox"):
+            ok = daemon._paste_text("hello")
+        self.assertFalse(ok)
+        self.assertEqual(len(daemon.transcript_history), 0)
+        self.assertEqual(daemon._last_pasted_len, 0)
+        self.assertIsNotNone(daemon._restore_timer)
+        daemon._restore_timer.cancel()
+
+    def test_uinput_releases_modifiers_on_write_failure(self) -> None:
+        import threading
+
+        kbd = object.__new__(dictation_daemon.UInputPasteKeyboard)
+        kbd.fd = 999
+        kbd.available = True
+        kbd._io_lock = threading.Lock()
+        events: list[tuple[int, int, int]] = []
+
+        def flaky_emit(_t, code, value):
+            events.append((code, value, 0))
+            if code == dictation_daemon.KEY_NAME_MAP["v"] and value == 1:
+                raise OSError("device gone")
+
+        kbd._emit = flaky_emit  # type: ignore[method-assign]
+        with self.assertRaises(OSError):
+            kbd.send_key("v", ctrl=True)
+        self.assertIn((dictation_daemon.KEY_LEFTCTRL, 0, 0), events)
+
+    def test_single_instance_lock_refuses_second_daemon(self) -> None:
+        import fcntl
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.runtime_dir = Path(tmp)
+            daemon.pid_file = Path(tmp) / "dictation.pid"
+            lock_fd = os.open(Path(tmp) / "daemon.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                daemon.run()
+                self.assertFalse(daemon.pid_file.exists())
+            finally:
+                os.close(lock_fd)
+
+    def test_config_parsing_tolerates_bad_values(self) -> None:
+        with patch.dict(dictation_daemon.os.environ, {"DICTATION_VAD_THRESHOLD_X": "abc"}, clear=False):
+            self.assertEqual(dictation_daemon._cfg_float("DICTATION_VAD_THRESHOLD_X", "nope", 0.45), 0.45)
+        with patch.dict(dictation_daemon.os.environ, {"DICTATION_VAD_THRESHOLD_X": "inf"}, clear=False):
+            self.assertEqual(dictation_daemon._cfg_float("DICTATION_VAD_THRESHOLD_X", "nope", 0.45), 0.45)
+        with patch.dict(dictation_daemon._CFG, {"hud": "false"}):
+            environ_key = "DICTATION_HUD_X_UNSET"
+            with patch.dict(dictation_daemon.os.environ, {}, clear=False):
+                dictation_daemon.os.environ.pop(environ_key, None)
+                self.assertFalse(dictation_daemon._cfg_bool(environ_key, "hud", True))
+
+    # --- wayland_hud ----------------------------------------------------
+    def test_hud_busy_buffer_and_malformed_wire(self) -> None:
+        import struct as _struct
+
+        import wayland_hud
+
+        wh = object.__new__(wayland_hud.WaylandHud)
+        b1 = SimpleNamespace(width=960, height=224, busy=True)
+        b2 = SimpleNamespace(width=960, height=224, busy=True)
+        wh._pool_bufs = [b1, b2]
+        self.assertIsNone(wh._acquire_buffer(960, 224))
+
+        wh2 = object.__new__(wayland_hud.WaylandHud)
+        wh2._registry_id = 7
+        wh2._free_ids = []
+        wh2.globals = {}
+        wh2.layer_surface_id = 99
+        wh2.send = lambda *_a, **_k: None  # type: ignore[method-assign]
+        wh2._dispatch(1, 0, b"\x01\x02")  # truncated protocol error: no raise
+        wh2._dispatch(1, 1, b"\x01")  # truncated delete_id: no raise
+        wh2._dispatch(7, 0, b"\x01\x00")  # truncated registry global: no raise
+        wh2._dispatch(99, 0, b"\x01")  # truncated configure: no raise
+
+        # sz < 8 wedges nothing: stream is declared closed so daemon fallback engages.
+        wh3 = object.__new__(wayland_hud.WaylandHud)
+        wh3._rx_buf = b""
+        wh3.closed = False
+        wh3.sock = SimpleNamespace(recv=lambda _n: _struct.pack("<II", 2, (4 << 16) | 0))
+        self.assertEqual(wh3._read_events(), [])
+        self.assertTrue(wh3.closed)
+
+    def test_hud_apply_state_sanitizes_nan_and_surrogates(self) -> None:
+        import wayland_hud
+
+        wh = object.__new__(wayland_hud.WaylandHud)
+        wh.visible = False
+        wh.state = "idle"
+        wh.text = ""
+        wh.hint = ""
+        wh.rms_level = -1
+        wh.can_clear = False
+        wh.can_repaste = False
+        wh.position = "top"
+        wh._clear_hovered = False
+        wh._repaste_hovered = False
+        wh._pulse_t0 = 0.0
+        wh._redraw = lambda: None  # type: ignore[method-assign]
+        wh.apply_state({"visible": True, "state": "listening", "text": "\ud800bad", "rms": float("nan")})
+        self.assertEqual(wh.rms_level, -1)
+        self.assertNotIn("\ud800", wh.text)
+        wh.apply_state({"visible": True, "state": "listening", "rms": float("inf")})
+        self.assertEqual(wh.rms_level, -1)
+
+    # --- voice_cli ------------------------------------------------------
+    def test_cli_pidfile_guards_and_action_cleanup(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "deckvox"
+            rt.mkdir(mode=0o700)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False), patch.object(
+                voice_cli.shutil, "which", return_value=None
+            ), patch.object(voice_cli.os, "kill") as mock_kill:
+                (rt / "dictation.pid").write_text("0\n", encoding="utf-8")
+                self.assertFalse(voice_cli._send_daemon_signal("SIGUSR1", signal.SIGUSR1))
+                (rt / "dictation.pid").write_text("999999999999\n", encoding="utf-8")
+                self.assertFalse(voice_cli._send_daemon_signal("SIGUSR1", signal.SIGUSR1))
+                (rt / "dictation.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+                self.assertFalse(voice_cli._send_daemon_signal("SIGUSR1", signal.SIGUSR1))
+                mock_kill.assert_not_called()
+
+                with patch.object(voice_cli, "_send_daemon_signal", return_value=False):
+                    self.assertFalse(voice_cli._send_daemon_action("cancel"))
+                self.assertFalse((rt / "cli_command").exists())
+
+    def test_cli_history_corrupt_and_selftest_unloads_on_failure(self) -> None:
+        import argparse
+        import tempfile
+        from pathlib import Path
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "deckvox"
+            rt.mkdir(mode=0o700)
+            (rt / "history.json").write_text("not json", encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False):
+                with self.assertRaises(SystemExit) as ctx:
+                    voice_cli.cmd_history(argparse.Namespace(json=False))
+                self.assertEqual(ctx.exception.code, 1)
+
+        ok_resp = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": "ready"})
+        calls: list[str] = []
+
+        def fake_post(url, **_kw):
+            calls.append(url)
+            if "transcriptions" in url:
+                raise RuntimeError("asr boom")
+            return ok_resp
+
+        with patch.object(voice_cli.httpx, "get", return_value=ok_resp), patch.object(
+            voice_cli.httpx, "post", side_effect=fake_post
+        ):
+            with self.assertRaises(RuntimeError):
+                voice_cli.cmd_selftest(argparse.Namespace(url="http://test"))
+        self.assertTrue(any("unload" in c for c in calls))
+
+    # --- installer script ----------------------------------------------
+    def test_installer_rejects_unit_injection_and_forwards_env(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": f"{tmp}/.config",
+                "XDG_DATA_HOME": f"{tmp}/.local/share",
+                "VOICE_HOTWORDS": "x\nExecStartPre=/tmp/pwned",
+                "VOICE_MODELS_DIR": "/mnt/models",
+            }
+            r = subprocess.run(
+                ["bash", str(root / "scripts" / "install-user-service.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            env["VOICE_HOTWORDS"] = "hello %n"
+            r = subprocess.run(
+                ["bash", str(root / "scripts" / "install-user-service.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            unit = Path(tmp, ".config/systemd/user/deckvox-server.service").read_text(encoding="utf-8")
+            self.assertIn("VOICE_MODELS_DIR", unit)
+            self.assertIn("%%n", unit)
+            self.assertNotIn("ExecStartPre=/tmp/pwned", unit)
+
 
 if __name__ == "__main__":
     unittest.main()
