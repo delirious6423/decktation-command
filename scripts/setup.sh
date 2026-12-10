@@ -47,7 +47,7 @@ if command -v uv >/dev/null 2>&1; then
 else
   # uv-created venvs contain no pip; bootstrap it when uv is unavailable on a rerun.
   if [[ ! -x "${PROJECT_DIR}/.venv/bin/pip" ]]; then
-    "${PROJECT_DIR}/.venv/bin/python" -m ensurepip --upgrade
+    "${PROJECT_DIR}/.venv/bin/python" -m ensurepip --upgrade --default-pip
   fi
   "${PROJECT_DIR}/.venv/bin/pip" install -e "${PROJECT_DIR}"
 fi
@@ -110,23 +110,19 @@ download_and_extract() {
   echo "==> Extracting ${name}..."
   STAGING_DIR="$(mktemp -d "${MODELS_DIR}/.staging-XXXXXX")"
   tar xf "${archive}" -C "${STAGING_DIR}"
-  local first_marker
-  first_marker="$(awk '{print $1}' <<<"${markers}")"
-  if [[ ! -e "${STAGING_DIR}/${name}/${first_marker}" ]]; then
-    echo "ERROR: archive ${archive} did not contain ${name}/${first_marker}; keeping existing target untouched" >&2
-    return 1
-  fi
+  # Verify the FULL marker set in staging before touching the existing target or
+  # deleting the archive: a partial/wrong-layout archive must lose nothing.
+  for marker in ${markers}; do
+    if [[ ! -e "${STAGING_DIR}/${name}/${marker}" ]]; then
+      echo "ERROR: archive ${archive} is missing ${name}/${marker}; keeping existing target untouched" >&2
+      return 1
+    fi
+  done
   rm -rf "${target}"
   mv "${STAGING_DIR}/${name}" "${target}"
   cleanup_staging
   STAGING_DIR=""
   rm -f "${archive}"
-  for marker in ${markers}; do
-    if [[ ! -e "${target}/${marker}" ]]; then
-      echo "ERROR: extracted ${name} is missing expected marker ${marker}" >&2
-      return 1
-    fi
-  done
 }
 download_and_extract "${ASR_DIR}" "${ASR_URL}" "conv_frontend.onnx encoder.int8.onnx decoder.int8.onnx tokenizer" "${ASR_SHA256}"
 
@@ -149,6 +145,10 @@ if [[ ! -f "${MODELS_DIR}/${VAD_FILE}" ]]; then
   # truncated silero_vad.onnx that later runs mistake for a complete download.
   curl -fSL -C - -o "${MODELS_DIR}/${VAD_FILE}.part" "${VAD_URL}"
   verify_sha256 "${MODELS_DIR}/${VAD_FILE}.part" "${VAD_SHA256}"
+  if [[ -d "${MODELS_DIR}/${VAD_FILE}" ]]; then
+    echo "ERROR: ${MODELS_DIR}/${VAD_FILE} is a directory; refusing to overwrite" >&2
+    exit 1
+  fi
   mv -f "${MODELS_DIR}/${VAD_FILE}.part" "${MODELS_DIR}/${VAD_FILE}"
 else
   echo "==> Silero VAD already present: ${MODELS_DIR}/${VAD_FILE}"

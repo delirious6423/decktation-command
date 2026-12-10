@@ -29,6 +29,7 @@ import secrets
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -55,8 +56,17 @@ except ImportError:  # pragma: no cover
 
 __version__ = "0.3.0"
 
+def _resolve_log_level(env_key: str) -> int:
+    raw = os.environ.get(env_key, "INFO").upper()
+    try:
+        return logging._checkLevel(raw)  # type: ignore[attr-defined]
+    except Exception:
+        print(f"Invalid {env_key}={raw!r}; falling back to INFO", file=sys.stderr)
+        return logging.INFO
+
+
 logging.basicConfig(
-    level=os.environ.get("VOICE_LOG_LEVEL", "INFO").upper(),
+    level=_resolve_log_level("VOICE_LOG_LEVEL"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("deckvox.server")
@@ -86,10 +96,17 @@ _CFG = _load_server_config(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    if env_key in os.environ:
+    # Empty/whitespace values are treated as unset (when a non-empty default exists):
+    # documented "" placeholders in config examples (e.g. models_dir = "", vad_model = "")
+    # and empty-but-set env vars must fall back to the default, never collapse to "."/""
+    # paths or invalid enum values.
+    if env_key in os.environ and os.environ[env_key].strip() != "":
         return os.environ[env_key]
     val = _CFG.get(toml_key)
-    return str(val) if val is not None else default
+    if val is None:
+        return default
+    text = str(val)
+    return text if (text.strip() != "" or default == "") else default
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
@@ -294,7 +311,13 @@ async def _load_asr_locked() -> tuple[sherpa_onnx.OfflineRecognizer, bool]:
         def _finish(_done: asyncio.Task) -> None:
             global asr_engine, asr_loading, asr_last_used, asr_last_load_sec
             try:
-                if not _done.cancelled() and _done.exception() is None and asr_engine is None:
+                if _done.cancelled():
+                    return
+                done_exc = _done.exception()
+                if done_exc is not None:
+                    logger.warning("Detached ASR load failed in background: %r", done_exc)
+                    return
+                if asr_engine is None:
                     # Keep the finished engine instead of discarding a completed load
                     # (the next request would otherwise pay a second full load).
                     asr_engine = _done.result()
@@ -478,7 +501,9 @@ def _decode_to_16k_mono_float32(raw_bytes: bytes, filename: str = "") -> tuple[n
                         proc.kill()
                         raise HTTPException(status_code=408, detail="ffmpeg audio decoding timed out")
                     fd = proc.stdout.fileno()  # type: ignore[union-attr]
-                    ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    ready = poller.poll(int(min(remaining, 0.5) * 1000))
                     if not ready:
                         if proc.poll() is not None:
                             break
@@ -601,6 +626,13 @@ async def lifespan(_app: FastAPI):
             await _unload_asr_locked("shutdown")
 
 
+def _safe_hostname(urlish: str) -> str:
+    try:
+        return (urlparse(urlish).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 def _openai_error(status_code: int, message: str, headers: dict | None = None) -> JSONResponse:
     types = {
         401: "authentication_error",
@@ -639,12 +671,27 @@ class _GuardMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+        started = False
+
+        async def tracking_send(message) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
         try:
-            await self._guarded(scope, receive, send)
+            await self._guarded(scope, receive, tracking_send)
         except _BodyTooLarge:
+            if started:
+                raise
             resp = _openai_error(413, f"Request body exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
             await resp(scope, receive, send)
         except Exception:
+            if started:
+                # Response already began (e.g. client disconnect mid-body): a second
+                # http.response.start would itself raise. Suppress like ServerErrorMiddleware.
+                logger.warning("Guard middleware error after response started; suppressing", exc_info=True)
+                return
             logger.exception("Guard middleware error")
             resp = _openai_error(500, "Internal server error")
             await resp(scope, receive, send)
@@ -655,7 +702,7 @@ class _GuardMiddleware:
         method = scope.get("method", "GET")
 
         host = headers.get("host", "")
-        hostname = (urlparse(f"//{host}").hostname or "").lower()
+        hostname = _safe_hostname(f"//{host}")
         bind_host = HOST_CONFIG.strip().lower().strip("[]")
         wildcard_bind = bind_host in ("0.0.0.0", "::", "")
         allowed_hosts: set[str] = set()
@@ -677,7 +724,7 @@ class _GuardMiddleware:
 
         origin = headers.get("origin", "")
         if origin:
-            origin_host = (urlparse(origin).hostname or "").lower()
+            origin_host = _safe_hostname(origin)
             if not (_is_loopback_host(origin_host) or origin_host in allowed_hosts or wildcard_bind):
                 resp = _openai_error(403, "Cross-origin requests are not allowed")
                 await resp(scope, receive, send)

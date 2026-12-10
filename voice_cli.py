@@ -36,7 +36,7 @@ import numpy as np
 import soundfile as sf
 
 __version__ = "0.3.0"
-DEFAULT_URL = os.environ.get("VOICE_SERVER_URL") or "http://127.0.0.1:8765"
+DEFAULT_URL = (os.environ.get("VOICE_SERVER_URL") or "").strip() or "http://127.0.0.1:8765"
 
 
 def _auth_headers() -> dict[str, str]:
@@ -98,11 +98,12 @@ def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
     pid_file = rt / "dictation.pid"
     if pid_file.is_file():
         try:
-            raw = pid_file.read_text(encoding="utf-8").strip()
-        except OSError:
+            raw = pid_file.read_bytes().decode("ascii").strip()
+        except (OSError, UnicodeDecodeError):
             return False
         # pid 0 would signal our own process group; absurd values overflow os.kill.
-        if raw.isdigit() and len(raw) <= 10:
+        # ASCII digits only: str.isdigit() accepts Unicode digits that int() may reject.
+        if re.fullmatch(r"[0-9]+", raw) and len(raw) <= 10:
             pid = int(raw)
             if 2 <= pid <= 4194304 and _pid_looks_like_daemon(pid):
                 try:
@@ -115,16 +116,23 @@ def _send_daemon_signal(sig_name: str, sig_num: int) -> bool:
 
 def _send_daemon_action(action: str) -> bool:
     rt = _runtime_dir()
-    rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return False
     # Per-invocation unique command file (timestamp-ordered), drained by the daemon on
     # SIGURG. A shared cli_command path races: concurrent calls overwrite each other and
     # one call's failure cleanup can unlink another call's successfully-sent command.
     cmd_file = rt / f"cli_command.{time.time_ns()}.{os.getpid()}.{secrets.token_hex(4)}"
+    # Publish atomically: write a dot-temp outside the daemon's cli_command.* glob,
+    # then os.replace — a concurrent drain can never observe/unlink a half-written file.
+    tmp_file = rt / f".cli_tmp.{os.getpid()}.{secrets.token_hex(4)}"
     try:
-        cmd_file.write_text(f"{action}\n", encoding="utf-8")
-        os.chmod(cmd_file, 0o600)
+        tmp_file.write_text(f"{action}\n", encoding="utf-8")
+        os.chmod(tmp_file, 0o600)
+        os.replace(tmp_file, cmd_file)
     except OSError:
-        cmd_file.unlink(missing_ok=True)
+        tmp_file.unlink(missing_ok=True)
         return False
     sig_num = getattr(signal, "SIGURG", signal.SIGUSR1)
     sent = False
@@ -327,14 +335,13 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     health_before.raise_for_status()
     print(f"Health (before): {health_before.json()}")
 
-    load_resp = httpx.post(f"{base}/v1/models/load", timeout=120.0, headers=_auth_headers())
-    load_resp.raise_for_status()
-    print(f"Hot-load       : {load_resp.json()}")
-
     buf = io.BytesIO()
     sf.write(buf, np.zeros(16000, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
     asr_failed = False
     try:
+        load_resp = httpx.post(f"{base}/v1/models/load", timeout=120.0, headers=_auth_headers())
+        load_resp.raise_for_status()
+        print(f"Hot-load       : {load_resp.json()}")
         asr_resp = httpx.post(
             f"{base}/v1/audio/transcriptions",
             files={"file": ("silence.wav", buf.getvalue(), "audio/wav")},
@@ -385,6 +392,7 @@ def main() -> None:
     sub.add_parser("selftest")
 
     args = parser.parse_args()
+    args.url = (args.url or "").strip() or DEFAULT_URL
     handlers = {
         "health": cmd_health,
         "load": cmd_load,
@@ -414,6 +422,9 @@ def main() -> None:
         sys.exit(1)
     except ValueError as exc:
         print(f"Server returned an invalid response: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except httpx.UnsupportedProtocol as exc:
+        print(f"Invalid server URL {args.url!r}: {exc}", file=sys.stderr)
         sys.exit(1)
 
 

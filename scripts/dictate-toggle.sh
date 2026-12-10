@@ -34,8 +34,12 @@ if [[ -f "${PID_FILE}" ]]; then
   # Strict parse: trim only leading/trailing whitespace of the first line, then require a
   # plain decimal PID (internal whitespace/digits from stray text are rejected, never joined).
   pid="$(head -n 1 "${PID_FILE}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  if [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid >= 2 )) && pid_is_daemon "${pid}"; then
-    kill -USR1 "${pid}"
+  pid_num=0
+  if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+    pid_num=$((10#${pid}))
+  fi
+  if [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid_num >= 2 )) && pid_is_daemon "${pid_num}"; then
+    kill -USR1 "${pid_num}"
     exit 0
   fi
 fi

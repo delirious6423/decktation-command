@@ -2288,7 +2288,9 @@ class TestSwarmRound2Regression(unittest.TestCase):
         wh2._needs_redraw = False
         wh2._dispatch(5, 0, b"")
         self.assertFalse(wh2.buffers[5].busy)
-        self.assertTrue(wh2._needs_redraw)
+        # Release alone must not set the flag (that self-triggered a redraw loop in R2);
+        # only _redraw's deferral branches set it, and run() retries on the next batch.
+        self.assertFalse(wh2._needs_redraw)
 
         wh.apply_state({"visible": True, "state": "listening", "rms": 10**400})
         self.assertEqual(wh.rms_level, -1)
@@ -2415,6 +2417,245 @@ class TestSwarmRound2Regression(unittest.TestCase):
         finally:
             innocent.kill()
             innocent.wait(timeout=5)
+
+
+
+class TestSwarmRound3Regression(unittest.TestCase):
+    """Regression tests for bugs confirmed in swarm review round 3."""
+
+    def test_cfg_str_empty_values_fall_back_to_default(self) -> None:
+        with patch.dict(os.environ, {"VOICE_MODELS_DIR_X": ""}, clear=False), patch.dict(voice_server._CFG, {}, clear=True):
+            self.assertEqual(
+                voice_server._cfg_str("VOICE_MODELS_DIR_X", "models_dir", "/default/models"),
+                "/default/models",
+            )
+        with patch.dict(dictation_daemon._CFG, {"vad_model": ""}, clear=True):
+            with patch.dict(dictation_daemon.os.environ, {}, clear=False):
+                dictation_daemon.os.environ.pop("DICTATION_VAD_MODEL_X", None)
+                self.assertEqual(
+                    dictation_daemon._cfg_str("DICTATION_VAD_MODEL_X", "vad_model", "/default/vad.onnx"),
+                    "/default/vad.onnx",
+                )
+
+    def test_daemon_reads_server_section_token_and_models_dir(self) -> None:
+        with patch.dict(dictation_daemon._SERVER_CFG, {"api_token": "s3cret", "models_dir": "/mnt/models"}, clear=True), patch.dict(
+            dictation_daemon._CFG, {}, clear=True
+        ):
+            with patch.dict(dictation_daemon.os.environ, {}, clear=False):
+                dictation_daemon.os.environ.pop("VOICE_API_TOKEN", None)
+                dictation_daemon.os.environ.pop("VOICE_MODELS_DIR", None)
+                self.assertEqual(dictation_daemon._server_auth_headers(), {"Authorization": "Bearer s3cret"})
+                self.assertEqual(str(dictation_daemon._models_dir_cfg()), "/mnt/models")
+
+    def test_coalesce_merge_failure_accounts_next_segment(self) -> None:
+        import threading
+
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.state_lock = threading.Lock()
+        daemon.stop_event = threading.Event()
+        daemon.segment_queue = dictation_daemon.queue.Queue(maxsize=4)
+        daemon._pending_segments = 2
+        daemon._utterance_gen = 0
+        seg1 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=None)
+        seg2 = dictation_daemon.CapturedSegment(samples=np.ones(8000, dtype=np.float32), gap_sec=0.1)
+        daemon.segment_queue.put(seg2)
+        with patch.object(dictation_daemon, "merge_audio_segments", side_effect=RuntimeError("merge boom")):
+            with self.assertRaises(RuntimeError):
+                daemon._coalesce_segments(seg1)
+        self.assertEqual(daemon._pending_segments, 1)
+        self.assertFalse(seg2.counted)
+        self.assertTrue(seg1.counted)
+
+    def test_dispatch_skips_non_utf8_command_file(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp)
+            bad = rt / "cli_command.111.1.aaaa"
+            bad.write_bytes(b"\xff\xfe")
+            good = rt / "cli_command.222.1.bbbb"
+            good.write_text("toggle\n", encoding="utf-8")
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.cli_cmd_file = rt / "cli_command"
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon._dispatch_cli_command_file()
+            self.assertFalse(bad.exists())
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "toggle")
+
+    def test_paste_last_transcript_reports_paste_failure(self) -> None:
+        daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+        daemon.transcript_history = dictation_daemon.collections.deque([{"text": "old"}], maxlen=10)
+        daemon.last_transcript_file = Path("/nonexistent/last.txt")
+        daemon._paste_text = lambda *_a, **_k: False  # type: ignore[method-assign]
+        daemon._emit_haptic = lambda _k: None  # type: ignore[method-assign]
+        updates: list[dict] = []
+        daemon.hud = SimpleNamespace(update=lambda **kw: updates.append(kw), enabled=False)
+        self.assertFalse(daemon.paste_last_transcript())
+        self.assertTrue(any(u.get("state") == "error" for u in updates))
+
+    def test_cli_action_publish_is_atomic_and_complete(self) -> None:
+        import tempfile
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=False), patch.object(
+                voice_cli, "_send_daemon_signal", return_value=True
+            ):
+                self.assertTrue(voice_cli._send_daemon_action("cancel"))
+            rt = Path(tmp) / "deckvox"
+            published = sorted(rt.glob("cli_command.*"))
+            self.assertEqual(len(published), 1)
+            self.assertEqual(published[0].read_text(encoding="utf-8"), "cancel\n")
+            self.assertEqual(list(rt.glob(".cli_tmp.*")), [])
+
+    def test_selftest_unloads_when_load_response_is_malformed(self) -> None:
+        import argparse
+
+        import voice_cli
+
+        calls: list[str] = []
+
+        def fake_post(url, **_kw):
+            calls.append(url)
+            if "load" in url and "unload" not in url:
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: (_ for _ in ()).throw(ValueError("bad json")),
+                )
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": "ok"})
+
+        ok_resp = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": "ok"})
+        with patch.object(voice_cli.httpx, "get", return_value=ok_resp), patch.object(
+            voice_cli.httpx, "post", side_effect=fake_post
+        ):
+            with self.assertRaises(ValueError):
+                voice_cli.cmd_selftest(argparse.Namespace(url="http://test"))
+        self.assertTrue(any("unload" in c for c in calls))
+
+    def test_server_malformed_ipv6_host_is_403_not_500(self) -> None:
+        async def scenario() -> None:
+            sent: list[dict] = []
+
+            async def _send(message) -> None:
+                sent.append(message)
+
+            async def _recv() -> dict:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/health",
+                "headers": [(b"host", b"[::1")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("test", 80),
+                "client": ("testclient", 50000),
+            }
+            await voice_server.app(scope, _recv, _send)
+            starts = [m for m in sent if m["type"] == "http.response.start"]
+            self.assertEqual(starts[0]["status"], 403)
+
+        asyncio.run(scenario())
+
+    def test_guard_suppresses_error_after_response_started(self) -> None:
+        async def scenario() -> None:
+            starts: list[dict] = []
+
+            async def _send(message) -> None:
+                if message["type"] == "http.response.start":
+                    starts.append(message)
+                    return
+                raise RuntimeError("client disconnected mid-body")
+
+            async def _recv() -> dict:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/health",
+                "headers": [(b"host", b"127.0.0.1")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("127.0.0.1", 8765),
+                "client": ("127.0.0.1", 50000),
+            }
+            old_engine = voice_server.asr_engine
+            voice_server.asr_engine = FakeASR("hi")
+            try:
+                await voice_server.app(scope, _recv, _send)  # must not raise a second-start error
+            finally:
+                voice_server.asr_engine = old_engine
+            self.assertEqual(len(starts), 1)
+
+        asyncio.run(scenario())
+
+    def test_installer_port_overflow_bracketed_v6_and_quote_path(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+
+        def run_installer(script: Path, tmp: str, extra: dict) -> subprocess.CompletedProcess:
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": f"{tmp}/.config",
+                "XDG_DATA_HOME": f"{tmp}/.local/share",
+                **extra,
+            }
+            return subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = root / "scripts" / "install-user-service.sh"
+            r = run_installer(script, tmp, {"VOICE_PORT": "18446744073709560381"})
+            self.assertNotEqual(r.returncode, 0)
+            r = run_installer(script, tmp, {"VOICE_HOST": "[2001:db8::1]"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            daemon_unit = Path(tmp, ".config/systemd/user/deckvox-daemon.service").read_text(encoding="utf-8")
+            self.assertIn("http://[2001:db8::1]:8765", daemon_unit)
+            quoted_dir = Path(tmp) / 'proj"quote' / "scripts"
+            quoted_dir.mkdir(parents=True)
+            dst = quoted_dir / "install-user-service.sh"
+            shutil.copy(script, dst)
+            r = run_installer(dst, tmp, {})
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_toggle_script_zero_padded_pid(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_script = Path(tmp) / "dictation_daemon.py"
+            fake_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            proc = subprocess.Popen([sys.executable, str(fake_script)])
+            try:
+                rt = Path(tmp) / "deckvox"
+                rt.mkdir(mode=0o700)
+                (rt / "dictation.pid").write_text(f"0{proc.pid}\n", encoding="utf-8")
+                stub_bin = Path(tmp) / "bin"
+                stub_bin.mkdir()
+                stub = stub_bin / "systemctl"
+                stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                stub.chmod(0o755)
+                env = {**os.environ, "XDG_RUNTIME_DIR": tmp, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+                r = subprocess.run(
+                    ["bash", str(root / "scripts" / "dictate-toggle.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
