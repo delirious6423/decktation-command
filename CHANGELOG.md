@@ -6,10 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed (swarm review rounds 1-2)
+### Fixed (swarm review rounds 1-4)
 - Daemon no longer dies on transient clipboard/HUD/thread errors; clipboard restore lifecycle fixed (no stranded transcripts, history only for successful pastes); segment clearing always backspaces (never `Ctrl+Z`); single-instance guard; stitch backspaces fail closed on unknown focus.
 - ASR server: decoded-audio duration cap, ffmpeg stdin-pipe decoding (playlist local-file reads blocked), request guards (body size, Host/Origin, optional `VOICE_API_TOKEN`), OpenAI error envelope, `verbose_json`, cancellation-safe model lock.
 - HUD/CLI/installer hardening: SHM buffer deferral, Wayland wire guards, PID identity checks before signalling, per-invocation CLI command files, systemd unit injection/escaping fixes, `setup.sh` rerun recovery with pinned SHA-256 checksums.
+- Round 3: empty config values no longer collapse to `.` paths; server `[server]` token/models honored by the daemon; generation-scoped pending accounting; HUD redraw-loop fix; atomic CLI command publishing; `poll()`-based ffmpeg streaming; installer IPv6/port/path validation and destination preflight.
+- Round 4: present-but-empty env overrides TOML back to defaults (matching the installer's forwarding contract); worker/HUD failure guards; failed-paste honesty in HUD/voice chains; spoken count `0` is not a command; chunked body limits on all POSTs; `httpx.InvalidURL` handling; QML HUD elides from the left like the native path.
 
 ### Upgrade note
 - Re-run `bash scripts/setup.sh` and `bash scripts/install-user-service.sh` after pulling: generated systemd units and venv dependencies are not refreshed by `git pull` alone.

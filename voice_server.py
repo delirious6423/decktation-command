@@ -73,10 +73,8 @@ logger = logging.getLogger("deckvox.server")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = Path(
-    os.environ.get(
-        "DECKVOX_CONFIG",
-        str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml"),
-    )
+    os.environ.get("DECKVOX_CONFIG")
+    or str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml")
 )
 
 
@@ -96,17 +94,18 @@ _CFG = _load_server_config(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    # Empty/whitespace values are treated as unset (when a non-empty default exists):
-    # documented "" placeholders in config examples (e.g. models_dir = "", vad_model = "")
-    # and empty-but-set env vars must fall back to the default, never collapse to "."/""
-    # paths or invalid enum values.
-    if env_key in os.environ and os.environ[env_key].strip() != "":
-        return os.environ[env_key]
+    # Precedence: non-empty env > present-but-empty env (=> default; this is how the
+    # installer forwards "reset this key" for TOML values) > non-empty TOML > default.
+    # Empty TOML placeholders (models_dir = "", vad_model = "") fall back to the default
+    # instead of collapsing to "." paths. Returned values are stripped.
+    if env_key in os.environ:
+        env_val = os.environ[env_key].strip()
+        return env_val if env_val else default
     val = _CFG.get(toml_key)
     if val is None:
         return default
-    text = str(val)
-    return text if (text.strip() != "" or default == "") else default
+    text = str(val).strip()
+    return text if (text or default == "") else default
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
@@ -270,6 +269,10 @@ async def _await_thread(func) -> object:
 
 def _release_lock_on_done(task: asyncio.Task | None) -> None:
     def _release(_done: asyncio.Task) -> None:
+        if not _done.cancelled():
+            done_exc = _done.exception()
+            if done_exc is not None:
+                logger.warning("Detached ASR operation failed in background: %r", done_exc)
         if asr_lock.locked():
             asr_lock.release()
 
@@ -698,7 +701,6 @@ class _GuardMiddleware:
 
     async def _guarded(self, scope, receive, send) -> None:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        path = scope.get("path", "")
         method = scope.get("method", "GET")
 
         host = headers.get("host", "")
@@ -748,10 +750,11 @@ class _GuardMiddleware:
             await resp(scope, receive, send)
             return
 
-        # Chunked multipart (no Content-Length): bounded pre-read so the 413 decision is
-        # ours, not Starlette's form-parser error conversion. Legit clients send a
-        # Content-Length, so this path stays off the hot path; the buffer is cap-bounded.
-        if method == "POST" and path == "/v1/audio/transcriptions" and not has_cl:
+        # Chunked POST (no Content-Length): bounded pre-read so the 413 decision is ours,
+        # not Starlette's form-parser error conversion. Applies to every POST path (not
+        # just ones whose handler reads the body). Legit clients send a Content-Length,
+        # so this stays off the hot path; the buffer is cap-bounded and replayed.
+        if method == "POST" and not has_cl:
             body = bytearray()
             while True:
                 message = await receive()

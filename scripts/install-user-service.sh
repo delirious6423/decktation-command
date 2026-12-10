@@ -20,7 +20,12 @@ VOICE_PORT="${VOICE_PORT:-8765}"
 # treated as a systemd specifier. Reject control characters outright and escape the rest.
 if [[ "${VOICE_HOST}" == \[*\] ]]; then
   inner_host="${VOICE_HOST:1:-1}"
-  if [[ ! "${inner_host}" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 -c 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "${inner_host}" 2>/dev/null; then
+      echo "ERROR: invalid VOICE_HOST (not a valid IPv6 literal): ${VOICE_HOST}" >&2
+      exit 1
+    fi
+  elif [[ "${inner_host}" != *:* ]]; then
     echo "ERROR: invalid VOICE_HOST: ${VOICE_HOST}" >&2
     exit 1
   fi
@@ -33,7 +38,7 @@ if [[ "${#VOICE_PORT}" -gt 5 ]] || [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (
   exit 1
 fi
 case "${VOICE_HOST}" in
-  127.0.0.1|localhost|::1|"[::1]") ;;
+  127.0.0.1|localhost|::1|"[::1]"|0:0:0:0:0:0:0:1|"[0:0:0:0:0:0:0:1]") ;;
   *)
     echo "WARNING: VOICE_HOST=${VOICE_HOST} binds beyond loopback; the server refuses to" >&2
     echo "         start without VOICE_API_TOKEN set (it would otherwise expose" >&2

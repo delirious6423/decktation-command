@@ -210,7 +210,7 @@ Window {
                 font.italic: root.hudState === "listening" && root.hudText.length > 0
                 font.weight: root.hudState === "committed" ? Font.DemiBold : Font.Medium
                 wrapMode: Text.Wrap
-                elide: Text.ElideRight
+                elide: Text.ElideLeft
                 maximumLineCount: 4
             }
 

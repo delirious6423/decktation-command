@@ -90,10 +90,8 @@ logger = logging.getLogger("deckvox.dictation")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = Path(
-    os.environ.get(
-        "DECKVOX_CONFIG",
-        str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml"),
-    )
+    os.environ.get("DECKVOX_CONFIG")
+    or str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml")
 )
 
 
@@ -123,17 +121,18 @@ _CFG, VOCABULARY_ALIASES, _SERVER_CFG = _load_toml_sections(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    # Empty/whitespace values are treated as unset (when a non-empty default exists):
-    # documented "" placeholders in config examples (e.g. models_dir = "", vad_model = "")
-    # and empty-but-set env vars must fall back to the default, never collapse to "."/""
-    # paths or invalid enum values.
-    if env_key in os.environ and os.environ[env_key].strip() != "":
-        return os.environ[env_key]
+    # Precedence: non-empty env > present-but-empty env (=> default; this is how the
+    # installer forwards "reset this key" for TOML values) > non-empty TOML > default.
+    # Empty TOML placeholders (models_dir = "", vad_model = "") fall back to the default
+    # instead of collapsing to "." paths. Returned values are stripped.
+    if env_key in os.environ:
+        env_val = os.environ[env_key].strip()
+        return env_val if env_val else default
     val = _CFG.get(toml_key)
     if val is None:
         return default
-    text = str(val)
-    return text if (text.strip() != "" or default == "") else default
+    text = str(val).strip()
+    return text if (text or default == "") else default
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
@@ -179,9 +178,9 @@ def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
 
 
 def _models_dir_cfg() -> Path:
-    env_val = os.environ.get("VOICE_MODELS_DIR", "").strip()
-    if env_val:
-        return Path(env_val)
+    if "VOICE_MODELS_DIR" in os.environ:
+        env_val = os.environ["VOICE_MODELS_DIR"].strip()
+        return Path(env_val) if env_val else BASE_DIR / "models"
     for section in (_CFG, _SERVER_CFG):
         val = section.get("models_dir")
         if isinstance(val, str) and val.strip():
@@ -372,6 +371,17 @@ def _get_runtime_dir() -> tuple[Path, bool]:
         rt.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(rt, 0o700)
         return rt, False
+    # Prefer the standard per-user runtime dir (matching voice_cli/dictate-toggle.sh
+    # fallbacks) so a manually launched daemon stays reachable by the CLI helpers.
+    user_rt = Path(f"/run/user/{os.getuid()}")
+    if user_rt.is_dir():
+        try:
+            rt = user_rt / "deckvox"
+            rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(rt, 0o700)
+            return rt, False
+        except OSError:
+            pass
     tmp = Path(tempfile.mkdtemp(prefix="deckvox-"))
     os.chmod(tmp, 0o700)
     return tmp, True
@@ -874,7 +884,10 @@ def _detect_display_env() -> dict[str, str]:
 
 
 def _server_auth_headers() -> dict[str, str]:
-    token = os.environ.get("VOICE_API_TOKEN", "").strip() or str(_SERVER_CFG.get("api_token") or "").strip()
+    if "VOICE_API_TOKEN" in os.environ:
+        token = os.environ["VOICE_API_TOKEN"].strip()
+    else:
+        token = str(_SERVER_CFG.get("api_token") or "").strip()
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
@@ -2995,8 +3008,9 @@ class ContinuousDictationDaemon:
             self.cmd_queue.put("cancel")
             return True
         if action.kind == "paste_last":
-            self.paste_last_transcript()
-            return False
+            # On failure: stop the chain here (True = stopped) so later actions don't run
+            # and the error toast isn't overwritten with a success summary.
+            return not self.paste_last_transcript()
         if not self.kbd.available:
             logger.warning("Cannot execute voice command %r without /dev/uinput", action.label)
             return False
@@ -3382,7 +3396,16 @@ class ContinuousDictationDaemon:
                         self._last_speech_ts = time.monotonic()
                         still_active = self.active
                         in_speech = self._in_speech
-                    if not in_speech:
+                    if not in_speech and not paste_ok:
+                        self.hud.update(
+                            visible=True,
+                            state="error",
+                            text="Paste failed",
+                            auto_clear_sec=2.0,
+                            can_clear=False,
+                            can_repaste=False,
+                        )
+                    elif not in_speech:
                         can_clear = getattr(self, "_last_pasted_len", 0) > 0
                         has_hist = bool(getattr(self, "transcript_history", None))
                         if still_active:
@@ -3428,9 +3451,12 @@ class ContinuousDictationDaemon:
             except Exception as exc:
                 logger.error("ASR request error: %s", exc)
                 self._decrement_pending(seg)
-                self.hud.update(visible=True, state="error", text=f"ASR error: {exc}", auto_clear_sec=2.5)
-                if not self.hud.enabled:
-                    notify("Dictation Error", f"Voice server error: {exc}")
+                try:
+                    self.hud.update(visible=True, state="error", text=f"ASR error: {exc}", auto_clear_sec=2.5)
+                    if not self.hud.enabled:
+                        notify("Dictation Error", f"Voice server error: {exc}")
+                except Exception:
+                    logger.exception("Error HUD/notification failed; transcribe worker continuing")
 
     def _on_cancel_button_press(self) -> None:
         """Context-sensitive R4 escape: abort active speech before paste, or clear last pasted text."""
@@ -3619,9 +3645,15 @@ class ContinuousDictationDaemon:
             try:
                 action = path.read_text(encoding="utf-8").strip().lower()
             except (OSError, UnicodeError):
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 continue
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
             if action in ("paste_last", "paste-last", "repaste"):
                 self.paste_last_transcript()
             elif action == "cancel":
