@@ -14,6 +14,7 @@
   - **`cancel_button = "R4"` (default):** Pressing `R4` while speaking or transcribing aborts VAD and discards in-flight ASR *before* pasting; pressing `R4` during the `4.0s` post-paste toast clears the last pasted segment hands-free (and does nothing when idle so stock `R4`=`Page Up` works normally).
 - **Window-Aware Terminal `Ctrl+Shift+V` & `SIGTSTP`-Safe Clear:** Automatically detects focused terminals (`konsole`, `yakuake`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `foot`, `xterm`, etc.) across KDE Wayland (`kdotool` or KWin Scripting D-Bus on Plasma 5/6) and X11/XWayland (zero-fork `libX11`) to dispatch `Ctrl+Shift+V` for paste and prevent `✕ Clear` / `"scratch that"` from ever sending `Ctrl+Z` (`SIGTSTP`) into a running terminal job.
 - **Screenshot-Safe Multi-MIME Clipboard + 10-Item `paste-last` Ring Buffer:** Snapshots and restores binary `image/png` screenshots (up to 8 MB) as well as plain text, while retaining the last 10 transcripts in RAM-backed `$XDG_RUNTIME_DIR/deckvox/history.json` (`0600`, zero SSD writes).
+- **Hardened Local Server & Installer:** Bounded compressed-upload and decoded-audio caps, Host/Origin validation, optional Bearer-token auth (`VOICE_API_TOKEN`, required on non-loopback binds), checksum-verified model downloads, and injection-safe systemd unit generation.
 - **Adaptive Short-Command Coalescing, Live Punctuation Stitching & `[vocabulary]` Aliases:** Fast-paths sub-`1.4s` voice commands (`0.10s` stitch wait vs. `0.35s` for prose), strips spurious mid-sentence periods live across consecutive chunks, and applies deterministic `[vocabulary]` post-ASR replacements.
 
 ## Measured Steam Deck OLED Footprint
@@ -34,7 +35,7 @@
 git clone https://github.com/delirious6423/deckvox.git
 cd deckvox
 
-# 1. Create virtualenv and download INT8 ASR + Silero VAD (~955 MB extracted)
+# 1. Create virtualenv and download INT8 ASR + Silero VAD (~955 MB extracted; SHA-256-verified, idempotent on rerun)
 bash scripts/setup.sh
 
 # 2. Install and start persistent user systemd services (survives SteamOS updates)
@@ -50,7 +51,7 @@ systemctl --user enable --now deckvox-server.service deckvox-daemon.service
 
 ## Configuration
 
-Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_CONFIG`) or environment variables (env vars override TOML):
+Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_CONFIG`) or environment variables (env vars override TOML; a present-but-empty env var resets that key to its built-in default, skipping the TOML value):
 
 > **Installer-time keys:** under the generated systemd units, `host`/`port` (server) and `server_url` (daemon) are baked into the units by `install-user-service.sh` from `VOICE_HOST`/`VOICE_PORT`/`VOICE_SERVER_URL` at install time and shadow the TOML keys. To change them, re-export the env vars and re-run the installer (then `daemon-reload` + restart), or edit the generated unit directly.
 
@@ -81,7 +82,7 @@ mode = "hybrid"               # "hybrid" (<250ms tap latches, >=250ms hold PTT),
 hybrid_hold_seconds = 0.25    # hold threshold (seconds) promoting hybrid press to push-to-talk
 haptics = true                # tactile Steam Deck trackpad feedback via HID 0x8F
 live_preview = false          # opt-in Stage-1 streaming preview (uses ~400 MB extra RAM)
-hud = true                    # zero-polling multi-line Wayland LayerShell status pill (with qml6 fallback)
+hud = true                    # zero-polling native Wayland LayerShell pill (qml6 fallback polls the state file)
 hud_position = "top"          # "top" (32px, clear of KDE panel & Steam OSK) or "bottom" (56px)
 hud_idle_close_seconds = 60   # close HUD overlay after N idle seconds (0 = keep resident)
 hud_commit_hold_seconds = 4.0 # seconds to keep the HUD + Paste/Clear pills visible after stopping
@@ -131,6 +132,18 @@ voice_commands = true         # parse spoken commands ("backspace", "paste last"
 - **Clipboard, Navigation & Control:** `copy` / `複製`, `copy all` / `全部複製`, `cut` / `剪下`, `paste` / `貼上`, `save file` / `存檔`, `press enter` / `回車`/`送出`, `space` / `空白鍵`, `tab`, `escape`, `跳到開頭` / `跳到結尾`, `拉到最上面` / `拉到最下面`, `往上滑兩次` / `往下滑兩次`, `往左移三個字` / `往上移兩行`, `stop dictation` / `停止聽寫`.
 - **Spoken Punctuation (inline or standalone):** `new line` / `換行`, `new paragraph` / `新段落`, `comma` / `逗號`, `period` / `句號`, `question mark` / `問號`, `exclamation mark` / `驚嘆號`, `colon` / `冒號`, `semicolon` / `分號`, `ellipsis` / `省略號`, `open/close quote` / `左/右引號`, `open/close parenthesis` / `左/右括號`, `左/右書名號`.
 
+## ASR Server API
+
+The server (`voice_server:app`, default `http://127.0.0.1:8765`) is OpenAI-compatible:
+
+- `GET /health` — status, model state, RSS
+- `GET /v1/models` — model list
+- `POST /v1/models/load` / `POST /v1/models/unload` — hot-load / unload the ASR model (RAM)
+- `POST /v1/audio/transcriptions` — multipart audio upload (`file`, `response_format=json|text|verbose_json`, `language`)
+- `POST /v1/audio/transcriptions/pcm16` — raw 16 kHz mono s16le PCM (`?language=&response_format=`)
+
+Errors use the OpenAI envelope (`{"error": {"message", "type", "code"}}`). Uploads are capped twice: compressed size (`max_upload_mb`, default 25 MB) and decoded duration (`max_audio_seconds`, default 1800 s). If `api_token` / `VOICE_API_TOKEN` is set, every endpoint requires `Authorization: Bearer <token>` (the CLI and daemon send it automatically from the env/config); binding a non-loopback `host` without a token is refused at startup.
+
 ## CLI & Diagnostics
 ```bash
 # Check server status & RAM usage
@@ -143,6 +156,9 @@ voice_commands = true         # parse spoken commands ("backspace", "paste last"
 .venv/bin/deckvox cancel
 .venv/bin/deckvox paste-last
 .venv/bin/deckvox history
+
+# If the server requires a token (VOICE_API_TOKEN / [server] api_token), export
+# VOICE_API_TOKEN for the CLI as well — it is sent on all server requests.
 
 # Run live hot-load -> transcribe -> unload smoke test
 .venv/bin/deckvox selftest
