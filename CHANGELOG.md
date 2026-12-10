@@ -4,6 +4,16 @@ All notable changes to **Deckvox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed (swarm review rounds 1-2)
+- Daemon no longer dies on transient clipboard/HUD/thread errors; clipboard restore lifecycle fixed (no stranded transcripts, history only for successful pastes); segment clearing always backspaces (never `Ctrl+Z`); single-instance guard; stitch backspaces fail closed on unknown focus.
+- ASR server: decoded-audio duration cap, ffmpeg stdin-pipe decoding (playlist local-file reads blocked), request guards (body size, Host/Origin, optional `VOICE_API_TOKEN`), OpenAI error envelope, `verbose_json`, cancellation-safe model lock.
+- HUD/CLI/installer hardening: SHM buffer deferral, Wayland wire guards, PID identity checks before signalling, per-invocation CLI command files, systemd unit injection/escaping fixes, `setup.sh` rerun recovery with pinned SHA-256 checksums.
+
+### Upgrade note
+- Re-run `bash scripts/setup.sh` and `bash scripts/install-user-service.sh` after pulling: generated systemd units and venv dependencies are not refreshed by `git pull` alone.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

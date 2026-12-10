@@ -160,9 +160,10 @@ def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
     return value
 
 
-VAD_MODEL_PATH = Path(_cfg_str("DICTATION_VAD_MODEL", "vad_model", str(BASE_DIR / "models" / "silero_vad.onnx")))
-DEFAULT_PARAFORMER_DIR = BASE_DIR / "models" / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"
-DEFAULT_ZIPFORMER_DIR = BASE_DIR / "models" / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+MODELS_DIR_CFG = Path(_cfg_str("VOICE_MODELS_DIR", "models_dir", str(BASE_DIR / "models")))
+VAD_MODEL_PATH = Path(_cfg_str("DICTATION_VAD_MODEL", "vad_model", str(MODELS_DIR_CFG / "silero_vad.onnx")))
+DEFAULT_PARAFORMER_DIR = MODELS_DIR_CFG / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"
+DEFAULT_ZIPFORMER_DIR = MODELS_DIR_CFG / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 PREVIEW_MODEL_DIR = Path(
     _cfg_str(
         "DICTATION_PREVIEW_MODEL",
@@ -843,6 +844,11 @@ def _detect_display_env() -> dict[str, str]:
     return found
 
 
+def _server_auth_headers() -> dict[str, str]:
+    token = os.environ.get("VOICE_API_TOKEN", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def _dbus_env() -> dict[str, str]:
     env = os.environ.copy()
     for key, value in _detect_display_env().items():
@@ -1216,6 +1222,9 @@ class CapturedSegment:
     gap_sec: float | None = None
     start_sample: int | None = None
     utterance_gen: int = 0
+    # True while this segment is still counted in _pending_segments (cleared by the
+    # generation-scoped decrement helper so stale discards can't steal a newer count).
+    counted: bool = True
 
 
 def merge_audio_segments(
@@ -2146,6 +2155,31 @@ class ContinuousDictationDaemon:
         except OSError as exc:
             logger.debug("Could not persist runtime transcript history: %s", exc)
 
+    def _safe_flush_vad(self) -> None:
+        """Flush VAD + drain segments without ever killing the calling capture thread."""
+        try:
+            self.vad.flush()
+            self._drain_vad_segments()
+        except Exception:
+            logger.exception("VAD flush failed; continuing capture")
+
+    def _decrement_pending(self, seg: CapturedSegment | None = None) -> None:
+        """Decrement _pending_segments for `seg` exactly once, generation-scoped.
+
+        A stale segment (older utterance generation, already zeroed by cancel/start)
+        must not steal the pending count of a newer utterance, and the worker's
+        exception handler must not double-decrement a segment whose success path
+        already accounted for it.
+        """
+        with self.state_lock:
+            if seg is not None:
+                if not getattr(seg, "counted", True):
+                    return
+                seg.counted = False
+                if seg.utterance_gen and seg.utterance_gen != getattr(self, "_utterance_gen", 0):
+                    return
+            self._pending_segments = max(0, self._pending_segments - 1)
+
     def _enqueue_segment(self, samples: CapturedSegment | np.ndarray) -> int:
         """Enqueue an audio segment, evicting the oldest if full. Returns number of evicted items."""
         evicted = 0
@@ -2362,7 +2396,7 @@ class ContinuousDictationDaemon:
         def _run() -> None:
             nonlocal warmup_done
             try:
-                resp = self._warmup_http.post(f"{self.server_url}/v1/models/load")
+                resp = self._warmup_http.post(f"{self.server_url}/v1/models/load", headers=_server_auth_headers())
                 resp.raise_for_status()
                 data = resp.json()
                 already = bool(data.get("already_loaded"))
@@ -2450,16 +2484,16 @@ class ContinuousDictationDaemon:
                 and not self._mic_ready_event.is_set()
             ):
                 self.hud.update(visible=True, state="loading", text="", hint="Waking microphone...", can_clear=False)
-                # Interruptible 50 ms polling. Only a queued stop/cancel/toggle aborts the
-                # start — and then it ROLLS BACK (active=False, previewer off, HUD hidden);
-                # returning with active=True left dictation live but silent-looking (no chime,
-                # no "listening" HUD). Unrelated queued commands (preload, cli_cmd, ...) are
-                # put back and processed right after the start completes normally.
+                # Interruptible 50 ms polling. Each poll scans the whole command queue
+                # (drain-and-requeue preserving order) for a stop/cancel/toggle: only those
+                # abort the start, and the aborting command is CONSUMED by the rollback
+                # (otherwise a queued "toggle" would be reprocessed afterwards and turn
+                # dictation straight back on). Unrelated commands stay queued in order and
+                # run right after the start completes normally.
                 deadline = time.monotonic() + 1.5
                 stop_ev = getattr(self, "stop_event", None)
                 cancel_wake = getattr(self, "_cancel_wake_event", None)
                 cmd_q = getattr(self, "cmd_queue", None)
-                queue_checked = False
                 rollback = False
                 while time.monotonic() < deadline:
                     if self._mic_ready_event.wait(timeout=0.04):
@@ -2467,27 +2501,48 @@ class ContinuousDictationDaemon:
                     if (stop_ev is not None and stop_ev.is_set()) or (
                         cancel_wake is not None and cancel_wake.is_set()
                     ):
-                        rollback = False
                         break
-                    if cmd_q is not None and not queue_checked:
-                        try:
-                            pending_cmd = cmd_q.get_nowait()
-                        except Exception:
-                            pending_cmd = None
-                        if pending_cmd is not None:
-                            cmd_q.put(pending_cmd)
-                            queue_checked = True
-                            if pending_cmd in ("stop", "cancel", "toggle"):
-                                rollback = True
+                    if cmd_q is not None:
+                        drained: list[str] = []
+                        while True:
+                            try:
+                                drained.append(cmd_q.get_nowait())
+                            except Exception:
                                 break
+                        abort_at = next(
+                            (i for i, c in enumerate(drained) if c in ("stop", "cancel", "toggle")),
+                            None,
+                        )
+                        for i, queued in enumerate(drained):
+                            if abort_at is not None and i == abort_at:
+                                continue  # consumed by the rollback below
+                            cmd_q.put(queued)
+                        if abort_at is not None:
+                            rollback = True
+                            break
                 if stop_ev is not None and stop_ev.is_set():
                     return
                 if rollback:
+                    # Roll back like cancel_dictation: no pending audio from the aborted
+                    # wake may survive to be transcribed/pasted afterwards.
                     with self.state_lock:
                         self.active = False
                         self._in_speech = False
                         self._speech_preroll.clear()
+                        self._pending_segments = 0
+                        self._utterance_gen = getattr(self, "_utterance_gen", 0) + 1
+                        self._session_last_text = ""
+                        if hasattr(self, "vad") and self.vad is not None:
+                            self.vad.reset()
                         self.previewer.set_active(False)
+                    while not self.segment_queue.empty():
+                        try:
+                            queued_seg = self.segment_queue.get_nowait()
+                            if queued_seg is None:
+                                self.segment_queue.put_nowait(None)
+                                break
+                        except Exception:
+                            break
                     flush_ev = getattr(self, "_segment_flush_event", None)
                     if flush_ev is not None:
                         flush_ev.set()
@@ -2706,6 +2761,8 @@ class ContinuousDictationDaemon:
             return False
 
         self._paste_text(last_text, record_history=False)
+        # The re-paste changed the document tail; any stale stitch basis is invalid now.
+        self._session_last_text = ""
         self._emit_haptic("command")
         with self.state_lock:
             still_active = self.active
@@ -2778,8 +2835,7 @@ class ContinuousDictationDaemon:
                 proc.kill()
             if flush_on_exit:
                 with self.state_lock:
-                    self.vad.flush()
-                    self._drain_vad_segments()
+                    self._safe_flush_vad()
 
     def _warm_audio_reader_loop(self) -> None:
         self._mic_reader_alive = True
@@ -2817,8 +2873,7 @@ class ContinuousDictationDaemon:
                             with self.state_lock:
                                 if self.flush_requested:
                                     self.flush_requested = False
-                                    self.vad.flush()
-                                    self._drain_vad_segments()
+                                    self._safe_flush_vad()
                                 elif (
                                     not self.active
                                     and self.idle_mic_close_sec > 0
@@ -2855,8 +2910,7 @@ class ContinuousDictationDaemon:
                                 else:
                                     if self.flush_requested:
                                         self.flush_requested = False
-                                        self.vad.flush()
-                                        self._drain_vad_segments()
+                                        self._safe_flush_vad()
                                     elif (
                                         self.idle_mic_close_sec > 0
                                         and self._last_dictation_end > 0
@@ -3034,12 +3088,14 @@ class ContinuousDictationDaemon:
             self._schedule_clip_restore()
             return False
 
-        if record_history:
-            self._record_transcript_history(text)
-
         if not self.kbd.available:
+            # Clipboard-only mode: the transcript IS the delivery mechanism, so it stays on
+            # the clipboard for a manual paste — do not restore the old snapshot over it.
             logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
-            self._schedule_clip_restore()
+            if record_history:
+                self._record_transcript_history(text)
+            with self._clip_lock:
+                self._saved_clip = None
             return True
 
         try:
@@ -3049,10 +3105,14 @@ class ContinuousDictationDaemon:
             time.sleep(0.03)
             self.kbd.send_paste(with_shift=use_shift)
         except Exception as exc:
+            # The paste keystroke failed: the text never reached any document. Restore the
+            # original clipboard, record no history, and report failure to callers.
             logger.warning("uinput paste failed: %s", exc)
             self._schedule_clip_restore()
-            return True
+            return False
 
+        if record_history:
+            self._record_transcript_history(text)
         with self._clip_lock:
             self._last_pasted_len = len(out_text)
             self._last_pasted_in_terminal = is_term
@@ -3115,8 +3175,8 @@ class ContinuousDictationDaemon:
             if merged is None:
                 return seg, nxt_item, False
             seg = merged
-            with self.state_lock:
-                self._pending_segments = max(0, self._pending_segments - 1)
+            if isinstance(nxt_item, CapturedSegment):
+                self._decrement_pending(nxt_seg)
         return seg, None, False
 
     def _transcribe_worker(self) -> None:
@@ -3141,15 +3201,18 @@ class ContinuousDictationDaemon:
                 else CapturedSegment(samples=item, utterance_gen=getattr(self, "_utterance_gen", 0))
             )
             if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
-                with self.state_lock:
-                    self._pending_segments = max(0, self._pending_segments - 1)
+                self._decrement_pending(seg)
                 continue
-            seg, deferred_item, saw_sentinel = self._coalesce_segments(seg)
+            try:
+                seg, deferred_item, saw_sentinel = self._coalesce_segments(seg)
+            except Exception:
+                logger.exception("Segment coalescing failed; dropping segment")
+                self._decrement_pending(seg)
+                continue
             if saw_sentinel:
                 shutdown_after = True
             if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
-                with self.state_lock:
-                    self._pending_segments = max(0, self._pending_segments - 1)
+                self._decrement_pending(seg)
                 continue
 
             samples = seg.samples
@@ -3163,7 +3226,7 @@ class ContinuousDictationDaemon:
             pcm16 = (np.clip(asr_samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
             post_kwargs: dict[str, object] = {
                 "content": pcm16,
-                "headers": {"Content-Type": "application/octet-stream"},
+                "headers": {**_server_auth_headers(), "Content-Type": "application/octet-stream"},
             }
             if ASR_LANGUAGE:
                 post_kwargs["params"] = {"language": ASR_LANGUAGE}
@@ -3175,8 +3238,7 @@ class ContinuousDictationDaemon:
                 resp.raise_for_status()
                 # Discard result if R4 / cancel_dictation occurred while HTTP request was in flight
                 if seg.utterance_gen != getattr(self, "_utterance_gen", 0):
-                    with self.state_lock:
-                        self._pending_segments = max(0, self._pending_segments - 1)
+                    self._decrement_pending(seg)
                     continue
                 data = resp.json()
                 raw_text = (data.get("text") or "").strip()
@@ -3196,8 +3258,8 @@ class ContinuousDictationDaemon:
                                 rtf=data.get("rtf"),
                             )
                             with self.state_lock:
-                                self._pending_segments = max(0, self._pending_segments - 1)
                                 self._last_speech_ts = time.monotonic()
+                            self._decrement_pending(seg)
                             self._execute_voice_actions(actions)
                             continue
                         text = convert_chinese(voice_commands.apply_spoken_punctuation(raw_text), self.zh_converter)
@@ -3234,7 +3296,10 @@ class ContinuousDictationDaemon:
                             except Exception:
                                 cur_win = ""
                             prev_win = (getattr(self, "_last_paste_window_class", "") or "").strip()
-                            if prev_win and cur_win and prev_win != cur_win:
+                            # Fail closed: stitch backspaces only when the current window is
+                            # positively identified AND matches the window that received the
+                            # previous chunk. Unknown detection (None/"") must skip, not bite.
+                            if not prev_win or not cur_win or prev_win != cur_win:
                                 logger.warning(
                                     "Focus changed during stitch (%r -> %r); skipping stitch backspaces",
                                     prev_win,
@@ -3263,8 +3328,8 @@ class ContinuousDictationDaemon:
                         self._paste_text(text)
                     self._session_last_text = text
 
+                    self._decrement_pending(seg)
                     with self.state_lock:
-                        self._pending_segments = max(0, self._pending_segments - 1)
                         self._last_speech_ts = time.monotonic()
                         still_active = self.active
                         in_speech = self._in_speech
@@ -3301,8 +3366,8 @@ class ContinuousDictationDaemon:
                         latency_ms=data.get("latency_ms"),
                         rtf=data.get("rtf"),
                     )
+                    self._decrement_pending(seg)
                     with self.state_lock:
-                        self._pending_segments = max(0, self._pending_segments - 1)
                         still_active = self.active
                         in_speech = self._in_speech
                         pending = self._pending_segments
@@ -3313,8 +3378,7 @@ class ContinuousDictationDaemon:
                             self.hud.update(visible=False, state="idle", text="", hint="")
             except Exception as exc:
                 logger.error("ASR request error: %s", exc)
-                with self.state_lock:
-                    self._pending_segments = max(0, self._pending_segments - 1)
+                self._decrement_pending(seg)
                 self.hud.update(visible=True, state="error", text=f"ASR error: {exc}", auto_clear_sec=2.5)
                 if not self.hud.enabled:
                     notify("Dictation Error", f"Voice server error: {exc}")
@@ -3483,22 +3547,39 @@ class ContinuousDictationDaemon:
             self.cmd_queue.put("quit")
 
     def _dispatch_cli_command_file(self) -> None:
+        """Drain all pending CLI command files (per-invocation unique names + legacy).
+
+        Each voice_cli invocation writes its own timestamp-ordered file, so concurrent
+        calls cannot overwrite each other; several may be queued by the time SIGURG is
+        handled, and all of them execute in file order.
+        """
         cmd_path = getattr(self, "cli_cmd_file", None)
-        if cmd_path is None or not Path(cmd_path).is_file():
+        if cmd_path is None:
             return
+        cmd_path = Path(cmd_path)
+        candidates: list[Path] = []
+        if cmd_path.is_file():
+            candidates.append(cmd_path)
         try:
-            action = Path(cmd_path).read_text(encoding="utf-8").strip().lower()
-            Path(cmd_path).unlink(missing_ok=True)
+            candidates.extend(
+                p for p in sorted(cmd_path.parent.glob("cli_command.*")) if p.is_file() and p.name != cmd_path.name
+            )
         except OSError:
-            return
-        if action in ("paste_last", "paste-last", "repaste"):
-            self.paste_last_transcript()
-        elif action == "cancel":
-            self.cancel_dictation()
-        elif action == "clear_last":
-            self.clear_last_segment()
-        elif action in ("toggle", "start", "stop", "preload"):
-            self.cmd_queue.put(action)
+            pass
+        for path in candidates:
+            try:
+                action = path.read_text(encoding="utf-8").strip().lower()
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            if action in ("paste_last", "paste-last", "repaste"):
+                self.paste_last_transcript()
+            elif action == "cancel":
+                self.cancel_dictation()
+            elif action == "clear_last":
+                self.clear_last_segment()
+            elif action in ("toggle", "start", "stop", "preload"):
+                self.cmd_queue.put(action)
 
     def _check_auto_stop_silence(self) -> None:
         if self.auto_stop_silence_sec <= 0 or self.mode not in ("toggle", "hybrid"):
@@ -3630,8 +3711,14 @@ class ContinuousDictationDaemon:
                     if self._restore_timer is not None:
                         self._restore_timer.cancel()
                         self._restore_timer = None
+                    saved = self._saved_clip
+                    self._saved_clip = None
+                # A quit inside the 0.35s post-paste window must still restore the user's
+                # original clipboard instead of stranding the transcript there.
+                if saved is not None:
+                    self.clipboard.restore(saved)
 
-            _safe_step("cancel restore timer", _cancel_restore_timer)
+            _safe_step("restore clipboard on shutdown", _cancel_restore_timer)
             if audio_thread is not None:
                 _safe_step("join audio thread", lambda: audio_thread.join(timeout=3.0))
             if hid_thread is not None:

@@ -653,10 +653,13 @@ class WaylandHud:
             serial, _w, _h = struct.unpack_from("<III", payload, 0)
             self.send(self.layer_surface_id, 6, struct.pack("<I", serial))
             self.configured = True
+            self._needs_redraw = True
         elif oid == self.layer_surface_id and op == 1:
             self.closed = True
         elif oid in self.buffers and op == 0:
             self.buffers[oid].busy = False
+            # A deferred redraw (both buffers busy) must be retried once one frees up.
+            self._needs_redraw = True
         elif oid == self.seat_id and op == 0 and len(payload) >= 4:
             caps = struct.unpack_from("<I", payload, 0)[0]
             if (caps & WL_SEAT_CAP_POINTER) and self.pointer_id == 0:
@@ -869,6 +872,8 @@ class WaylandHud:
             self._apply_anchor_and_margin()
 
         if self.closed or not self.configured:
+            if not self.closed:
+                self._needs_redraw = True
             return
 
         show_rms = self.rms_level >= 0 and self.state in ("listening", "speaking")
@@ -890,6 +895,9 @@ class WaylandHud:
 
         buf = self._acquire_buffer(self.width, self.height)
         if buf is None:
+            # Deferral must reschedule: run() re-checks _needs_redraw after the next
+            # Wayland batch (the buffer release that frees a pool buffer).
+            self._needs_redraw = True
             return
         self._clear_btn_rect, self._repaste_btn_rect, pill_box = self.gfx.render(
             buf.mm,
@@ -952,7 +960,12 @@ class WaylandHud:
         self.can_repaste = bool(data.get("can_repaste", False))
         raw_rms = data.get("rms")
         # json.loads accepts NaN/Infinity tokens; int() on those raises — reject non-finite.
-        if isinstance(raw_rms, (int, float)) and not isinstance(raw_rms, bool) and math.isfinite(raw_rms):
+        # Huge ints (10**400) overflow math.isfinite's float conversion — range-check ints directly.
+        if isinstance(raw_rms, bool):
+            self.rms_level = -1
+        elif isinstance(raw_rms, int):
+            self.rms_level = raw_rms if -(2**31) <= raw_rms < 2**31 else -1
+        elif isinstance(raw_rms, float) and math.isfinite(raw_rms):
             self.rms_level = int(raw_rms)
         else:
             self.rms_level = -1
