@@ -17,6 +17,11 @@ VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${VA
 echo "==> Setting up Deckvox in ${PROJECT_DIR}"
 mkdir -p "${MODELS_DIR}"
 
+if [[ -d "${MODELS_DIR}/${VAD_FILE}" ]]; then
+  echo "ERROR: ${MODELS_DIR}/${VAD_FILE} is a directory; refusing to overwrite it (remove it and rerun)" >&2
+  exit 1
+fi
+
 STAGING_DIR=""
 cleanup_staging() {
   if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
@@ -132,11 +137,6 @@ if [[ "${WITH_PREVIEW}" == "1" ]]; then
   rm -f "${MODELS_DIR}/${PREVIEW_DIR}/encoder.onnx" "${MODELS_DIR}/${PREVIEW_DIR}/decoder.onnx"
 else
   echo "==> Skipping optional Stage-1 live preview model (set SETUP_WITH_PREVIEW=1 to download)"
-fi
-
-if [[ -d "${MODELS_DIR}/${VAD_FILE}" ]]; then
-  echo "ERROR: ${MODELS_DIR}/${VAD_FILE} is a directory; refusing to overwrite it (remove it and rerun)" >&2
-  exit 1
 fi
 
 if [[ -f "${MODELS_DIR}/${VAD_FILE}" ]] && ! verify_sha256 "${MODELS_DIR}/${VAD_FILE}" "${VAD_SHA256}" 2>/dev/null; then

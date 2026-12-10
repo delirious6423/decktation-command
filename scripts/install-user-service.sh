@@ -13,38 +13,59 @@ APP_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
 
 VOICE_HOST="${VOICE_HOST:-127.0.0.1}"
 VOICE_PORT="${VOICE_PORT:-8765}"
+if [[ "${#VOICE_PORT}" -gt 5 ]] || [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (( 10#${VOICE_PORT} > 65535 )); then
+  echo "ERROR: invalid VOICE_PORT: ${VOICE_PORT} (expected a decimal port 1-65535, no leading zeros)" >&2
+  exit 1
+fi
 
 # --- Validate + normalize inputs that land in generated unit files -------------------
 # Environment values are interpolated into unit files; CR/LF would let a value inject
 # whole new directives (ExecStartPre=, Environment=LD_PRELOAD=, ...), and "%" would be
 # treated as a systemd specifier. Reject control characters outright and escape the rest.
+# Resolve a validator: system python3, else the project venv interpreter; fail closed
+# (host validation is a safety boundary, not optional polish).
+VALIDATOR_PY=""
+if command -v python3 >/dev/null 2>&1; then
+  VALIDATOR_PY="python3"
+elif [[ -x "${PROJECT_DIR}/.venv/bin/python" ]]; then
+  VALIDATOR_PY="${PROJECT_DIR}/.venv/bin/python"
+else
+  echo "ERROR: python3 is required to validate VOICE_HOST; install it or run scripts/setup.sh first." >&2
+  exit 1
+fi
+
+# Bracketed IPv6 literal: must parse as IPv6 with no scope/zone ID (%-forms are corrupted
+# by systemd specifier expansion downstream, so reject them outright).
 if [[ "${VOICE_HOST}" == \[*\] ]]; then
   inner_host="${VOICE_HOST:1:-1}"
-  if command -v python3 >/dev/null 2>&1; then
-    if ! python3 -c 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "${inner_host}" 2>/dev/null; then
-      echo "ERROR: invalid VOICE_HOST (not a valid IPv6 literal): ${VOICE_HOST}" >&2
-      exit 1
-    fi
-  elif [[ "${inner_host}" != *:* ]]; then
-    echo "ERROR: invalid VOICE_HOST: ${VOICE_HOST}" >&2
+  if ! "${VALIDATOR_PY}" -c 'import ipaddress,sys; a=ipaddress.IPv6Address(sys.argv[1]); assert a.scope_id is None' "${inner_host}" 2>/dev/null; then
+    echo "ERROR: invalid VOICE_HOST (not a valid IPv6 literal, or scoped/zoned form): ${VOICE_HOST}" >&2
     exit 1
   fi
-elif [[ ! "${VOICE_HOST}" =~ ^[A-Za-z0-9._:\-]+$ ]]; then
+elif [[ "${VOICE_HOST}" == *:* ]]; then
+  # Unbracketed colon host: must be a plain IPv6 literal too.
+  if ! "${VALIDATOR_PY}" -c 'import ipaddress,sys; a=ipaddress.IPv6Address(sys.argv[1]); assert a.scope_id is None' "${VOICE_HOST}" 2>/dev/null; then
+    echo "ERROR: invalid VOICE_HOST (colon hosts must be valid IPv6 literals): ${VOICE_HOST}" >&2
+    exit 1
+  fi
+elif [[ ! "${VOICE_HOST}" =~ ^[A-Za-z0-9._\-]+$ ]]; then
   echo "ERROR: invalid VOICE_HOST: ${VOICE_HOST}" >&2
   exit 1
 fi
-if [[ "${#VOICE_PORT}" -gt 5 ]] || [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (( 10#${VOICE_PORT} > 65535 )); then
-  echo "ERROR: invalid VOICE_PORT: ${VOICE_PORT} (expected a decimal port 1-65535, no leading zeros)" >&2
-  exit 1
+_host_is_loopback=0
+_check_host="${VOICE_HOST}"
+_check_host="${_check_host#[}"
+_check_host="${_check_host%]}"
+if [[ "${_check_host}" =~ ^[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]$ ]]; then
+  _host_is_loopback=1
+elif "${VALIDATOR_PY}" -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).is_loopback else 1)' "${_check_host}" 2>/dev/null; then
+  _host_is_loopback=1
 fi
-case "${VOICE_HOST}" in
-  127.0.0.1|localhost|::1|"[::1]"|0:0:0:0:0:0:0:1|"[0:0:0:0:0:0:0:1]") ;;
-  *)
-    echo "WARNING: VOICE_HOST=${VOICE_HOST} binds beyond loopback; the server refuses to" >&2
-    echo "         start without VOICE_API_TOKEN set (it would otherwise expose" >&2
-    echo "         unauthenticated transcription + model load/unload)." >&2
-    ;;
-esac
+if [[ "${_host_is_loopback}" == "0" ]]; then
+  echo "WARNING: VOICE_HOST=${VOICE_HOST} binds beyond loopback; the server refuses to" >&2
+  echo "         start without VOICE_API_TOKEN set (it would otherwise expose" >&2
+  echo "         unauthenticated transcription + model load/unload)." >&2
+fi
 
 # Normalize the bind host once: strip brackets for Environment/uvicorn --host, and
 # bracketize IPv6 literals when building URLs (http://::1:8765 is invalid).

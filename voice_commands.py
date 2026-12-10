@@ -12,6 +12,7 @@ Safety principle:
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -551,10 +552,16 @@ MAX_REPEAT = 20
 
 def _parse_count(token: str) -> int | None:
     if token.isdigit():
+        # Regex \d matches Unicode Nd digits (fullwidth, Arabic-Indic, ...); normalize
+        # them to ASCII first so zero-stripping/capping below is digit-script agnostic.
+        try:
+            normalized = "".join(str(unicodedata.decimal(ch)) for ch in token)
+        except (ValueError, TypeError):
+            return None
         # Avoid int() on arbitrarily long digit strings (ValueError past ~4300 digits):
         # anything with more significant digits than the cap saturates at the cap.
         # A spoken count of 0 is NOT a command (None -> clause fails safe to literal).
-        significant = token.lstrip("0")
+        significant = normalized.lstrip("0")
         if not significant:
             return None
         if len(significant) > 2:

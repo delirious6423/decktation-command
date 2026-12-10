@@ -72,9 +72,10 @@ logging.basicConfig(
 logger = logging.getLogger("deckvox.server")
 
 BASE_DIR = Path(__file__).resolve().parent
+_XDG_CONFIG_HOME = (os.environ.get("XDG_CONFIG_HOME") or "").strip() or str(Path.home() / ".config")
 CONFIG_FILE = Path(
-    os.environ.get("DECKVOX_CONFIG")
-    or str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "deckvox" / "config.toml")
+    (os.environ.get("DECKVOX_CONFIG") or "").strip()
+    or str(Path(_XDG_CONFIG_HOME) / "deckvox" / "config.toml")
 )
 
 
@@ -169,6 +170,8 @@ DEFAULT_LANGUAGE = _cfg_str("VOICE_LANGUAGE", "language", "").strip()
 MAX_AUDIO_SECONDS = max(1.0, _cfg_float("VOICE_MAX_AUDIO_SECONDS", "max_audio_seconds", 1800.0))
 MAX_AUDIO_SAMPLES = int(MAX_AUDIO_SECONDS * 16000)
 HOST_CONFIG = _cfg_str("VOICE_HOST", "host", "127.0.0.1")
+if HOST_CONFIG.startswith("[") and HOST_CONFIG.endswith("]"):
+    HOST_CONFIG = HOST_CONFIG[1:-1]  # normalize bracketed IPv6 once for bind + guards
 API_TOKEN = _cfg_str("VOICE_API_TOKEN", "api_token", "")
 # Multipart overhead allowance (boundaries, filenames, other fields) on top of the file cap.
 BODY_LIMIT_OVERHEAD_BYTES = 1024 * 1024
@@ -756,6 +759,7 @@ class _GuardMiddleware:
         # so this stays off the hot path; the buffer is cap-bounded and replayed.
         if method == "POST" and not has_cl:
             body = bytearray()
+            complete = False
             while True:
                 message = await receive()
                 if message.get("type") != "http.request":
@@ -764,7 +768,11 @@ class _GuardMiddleware:
                 if len(body) > MAX_BODY_BYTES:
                     raise _BodyTooLarge()
                 if not message.get("more_body", False):
+                    complete = True
                     break
+            if not complete:
+                # Client disconnected mid-body: never execute a handler on truncated input.
+                return
             replayed = False
 
             async def replay_receive():

@@ -2877,5 +2877,134 @@ class TestSwarmRound4Regression(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+
+class TestSwarmRound5Regression(unittest.TestCase):
+    """Regression tests for bugs confirmed in swarm review round 5."""
+
+    def test_unicode_digit_counts(self) -> None:
+        self.assertEqual(voice_commands.parse_voice_commands("backspace ０"), [])
+        self.assertEqual(voice_commands.parse_voice_commands("undo ０"), [])
+        three = voice_commands.parse_voice_command("backspace ００３")
+        self.assertIsNotNone(three)
+        self.assertEqual(three.repeat, 3)
+
+    def test_dispatch_action_failure_does_not_wedge_drain(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp)
+            (rt / "cli_command.111.1.aaaa").write_text("paste_last\n", encoding="utf-8")
+            (rt / "cli_command.222.1.bbbb").write_text("toggle\n", encoding="utf-8")
+            daemon = object.__new__(dictation_daemon.ContinuousDictationDaemon)
+            daemon.cli_cmd_file = rt / "cli_command"
+            daemon.cmd_queue = dictation_daemon.queue.SimpleQueue()
+            daemon.paste_last_transcript = lambda: (_ for _ in ()).throw(OSError("hud gone"))  # type: ignore[method-assign]
+            daemon._dispatch_cli_command_file()
+            self.assertEqual(daemon.cmd_queue.get_nowait(), "toggle")
+
+    def test_runtime_dir_primary_failure_falls_through(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "xdg"
+            blocker.write_text("not a dir", encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(blocker)}, clear=False):
+                rt, owns = dictation_daemon._get_runtime_dir()
+            self.assertTrue(rt.is_dir())
+            self.assertIn("deckvox", rt.name)
+            if owns:
+                import shutil
+
+                shutil.rmtree(rt, ignore_errors=True)
+
+    def test_server_chunked_disconnect_does_not_execute_handler(self) -> None:
+        async def scenario() -> None:
+            old_engine = voice_server.asr_engine
+            fake = FakeASR("hi")
+            voice_server.asr_engine = fake
+            sent: list[dict] = []
+            messages = [
+                {"type": "http.request", "body": b"partial", "more_body": True},
+                {"type": "http.disconnect"},
+            ]
+
+            async def _recv() -> dict:
+                return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+            async def _send(message) -> None:
+                sent.append(message)
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/models/unload",
+                "headers": [(b"host", b"127.0.0.1")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("127.0.0.1", 8765),
+                "client": ("127.0.0.1", 50000),
+            }
+            try:
+                await voice_server.app(scope, _recv, _send)
+                engine_after = voice_server.asr_engine
+            finally:
+                voice_server.asr_engine = old_engine
+            self.assertIs(engine_after, fake)  # unload handler never ran
+            self.assertEqual(sent, [])  # handler never ran, no response started
+
+        asyncio.run(scenario())
+
+    def test_host_config_brackets_normalized(self) -> None:
+        import importlib
+
+        with patch.dict(os.environ, {"VOICE_HOST": "[::1]"}, clear=False):
+            importlib.reload(voice_server)
+            try:
+                self.assertEqual(voice_server.HOST_CONFIG, "::1")
+                self.assertTrue(voice_server._is_loopback_host(voice_server.HOST_CONFIG))
+            finally:
+                importlib.reload(voice_server)
+
+    def test_transcribe_unreadable_file_is_clean_error(self) -> None:
+        import argparse
+        import tempfile
+
+        import voice_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "a.wav"
+            f.write_bytes(b"x")
+            f.chmod(0)
+            try:
+                with self.assertRaises(SystemExit) as ctx:
+                    voice_cli.cmd_transcribe(argparse.Namespace(audio=str(f), url="http://test"))
+                self.assertEqual(ctx.exception.code, 1)
+            finally:
+                f.chmod(0o644)
+
+    def test_installer_rejects_scoped_and_bogus_colon_hosts(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            for host in ("[fe80::1%lo]", "dead:beef"):
+                env = {
+                    **os.environ,
+                    "HOME": tmp,
+                    "XDG_CONFIG_HOME": f"{tmp}/.config",
+                    "XDG_DATA_HOME": f"{tmp}/.local/share",
+                    "VOICE_HOST": host,
+                }
+                r = subprocess.run(
+                    ["bash", str(root / "scripts" / "install-user-service.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(r.returncode, 0, host)
+
+
 if __name__ == "__main__":
     unittest.main()

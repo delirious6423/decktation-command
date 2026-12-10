@@ -35,8 +35,10 @@ if [[ -f "${PID_FILE}" ]]; then
   # plain decimal PID (internal whitespace/digits from stray text are rejected, never joined).
   pid="$(head -n 1 "${PID_FILE}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   pid_num=0
-  if [[ "${pid}" =~ ^[0-9]+$ ]] && (( ${#pid} <= 7 )); then
-    pid_num=$((10#${pid}))
+  pid_norm="${pid#"${pid%%[!0]*}"}"
+  [[ -n "${pid_norm}" ]] || pid_norm="0"
+  if [[ "${pid}" =~ ^[0-9]+$ ]] && (( ${#pid_norm} <= 7 )); then
+    pid_num=$((10#${pid_norm}))
   fi
   if [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid_num >= 2 )) && pid_is_daemon "${pid_num}"; then
     kill -USR1 "${pid_num}"
