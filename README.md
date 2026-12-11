@@ -186,7 +186,7 @@ systemctl --user daemon-reload
 systemctl --user restart deckvox-server.service deckvox-daemon.service
 ```
 
-> **Migration (Game Mode change):** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), and `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`. Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
+> **Migration (Game Mode change):** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`, and `systemctl --user restart deckvox-server.service deckvox-daemon.service` (required: `enable --now` does not restart an already-running process, so the old unit definition/HUD state would otherwise persist). Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes and default changes (in `v0.3.0`, `mode = "hybrid"` and `hud_position = "top"` are now enabled by default unless overridden in `~/.config/deckvox/config.toml`).
 
