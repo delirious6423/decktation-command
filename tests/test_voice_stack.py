@@ -2038,6 +2038,41 @@ class TestSwarmRound1Regression(unittest.TestCase):
             self.assertIn("%%n", unit)
             self.assertNotIn("ExecStartPre=/tmp/pwned", unit)
 
+    def test_installer_binds_units_to_plasma_workspace_only(self) -> None:
+        import subprocess
+        import tempfile
+
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": f"{tmp}/.config",
+                "XDG_DATA_HOME": f"{tmp}/.local/share",
+            }
+            r = subprocess.run(
+                ["bash", str(root / "scripts" / "install-user-service.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for name in ("deckvox-server.service", "deckvox-daemon.service"):
+                unit = Path(tmp, ".config/systemd/user", name).read_text(encoding="utf-8")
+                self.assertIn("BindsTo=plasma-workspace.target", unit, name)
+                unit_section = unit.split("[Service]", 1)[0]
+                self.assertTrue(
+                    any("plasma-workspace.target" in line for line in unit_section.splitlines() if line.startswith("After=")),
+                    name,
+                )
+                self.assertNotIn("WantedBy=default.target", unit, name)
+                install_section = unit.split("[Install]", 1)[1]
+                self.assertIn("WantedBy=plasma-workspace.target", install_section, name)
+            daemon_unit = Path(tmp, ".config/systemd/user/deckvox-daemon.service").read_text(encoding="utf-8")
+            self.assertIn("Wants=deckvox-server.service", daemon_unit)
+            self.assertIn("After=deckvox-server.service", daemon_unit)
+
 
 
 class TestSwarmRound2Regression(unittest.TestCase):
