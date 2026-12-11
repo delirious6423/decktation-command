@@ -49,6 +49,8 @@ systemctl --user enable --now deckvox-server.service deckvox-daemon.service
 
 > **Note on Steam Deck Desktop Layout:** `L4` is chosen as the default trigger because Valve's stock Desktop Layout maps `L4` to `Left Shift` (single taps have no desktop side effects). `R4` (`cancel_button`) is only intercepted while Deckvox is actively recording or showing its 4-second post-paste toast, preserving stock `R4` (`Page Up`) scrolling when idle.
 
+> **Desktop Mode only:** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users upgrading must re-run the installer and re-enable the units as described under [Upgrading](#upgrading) so stale `default.target.wants` symlinks are removed.
+
 ## Configuration
 
 Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_CONFIG`) or environment variables (env vars override TOML; a present-but-empty env var resets that key to its built-in default, skipping the TOML value):
@@ -183,6 +185,9 @@ bash scripts/install-user-service.sh     # REGENERATE systemd units (env forward
 systemctl --user daemon-reload
 systemctl --user restart deckvox-server.service deckvox-daemon.service
 ```
+
+> **Migration (Game Mode change):** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), and `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`. Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
+
 See [CHANGELOG.md](CHANGELOG.md) for release notes and default changes (in `v0.3.0`, `mode = "hybrid"` and `hud_position = "top"` are now enabled by default unless overridden in `~/.config/deckvox/config.toml`).
 
 ## License

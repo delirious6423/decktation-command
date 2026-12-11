@@ -165,7 +165,8 @@ trap 'rm -f "${SERVER_TMP}" "${DAEMON_TMP}" "${DESKTOP_TMP}"' EXIT
 cat > "${SERVER_TMP}" <<EOF
 [Unit]
 Description=Deckvox Local ASR Server (Qwen3-ASR-0.6B INT8, Low-RAM Lazy/Idle Unload)
-After=network.target pipewire.service
+After=network.target pipewire.service plasma-workspace.target
+BindsTo=plasma-workspace.target
 
 [Service]
 Type=simple
@@ -178,13 +179,14 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=plasma-workspace.target
 EOF
 
 cat > "${DAEMON_TMP}" <<EOF
 [Unit]
 Description=Deckvox Continuous Voice Dictation & Commands (Hardware Trigger + Silero VAD)
-After=deckvox-server.service graphical-session.target pipewire.service
+After=deckvox-server.service graphical-session.target pipewire.service plasma-workspace.target
+BindsTo=plasma-workspace.target
 Wants=deckvox-server.service
 
 [Service]
@@ -197,7 +199,7 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=plasma-workspace.target
 EOF
 
 cat > "${DESKTOP_TMP}" <<EOF
